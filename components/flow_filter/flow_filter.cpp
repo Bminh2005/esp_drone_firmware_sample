@@ -24,7 +24,10 @@ public:
         P(1, 1) = 0.1f;
 
         // Nhiễu quá trình Q (gia tốc IMU)
-        Q(0, 0) = 0.2f;
+        Q(0, 0) = 0.001f; // Nhiễu vị trí nhỏ
+        Q(0, 1) = 0.0f;
+        Q(1, 0) = 0.0f;
+        Q(1, 1) = 0.1f; // Nhiễu gia tốc IMU tác động lên trục Vận tốc X(1,0)
     }
     void ZeroVelocity()
     {
@@ -34,7 +37,7 @@ public:
 
     void LinearizeFG(dspm::Mat &x, float *u) override
     {
-        // F matrix: pos_dot = vel, vel_dot = 0
+        // F matrix: pos_dot = vel, vel_dot = 0 (không có suy giảm vận tốc giả)
         F(0, 0) = 0.0f;
         F(0, 1) = 1.0f;
         F(1, 0) = 0.0f;

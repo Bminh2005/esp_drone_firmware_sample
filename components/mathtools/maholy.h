@@ -56,7 +56,7 @@ extern "C"
      * @brief Trích xuất Quaternion trạng thái hiện tại [q0, q1, q2, q3]
      */
     void mahony_get_quaternion(float *q0, float *q1, float *q2, float *q3);
-
+    void mahony_set_accel_weight(float weight);
 #ifdef __cplusplus
 }
 #endif

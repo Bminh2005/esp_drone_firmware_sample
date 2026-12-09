@@ -17,15 +17,15 @@
 #define LEDC_PWM_RES LEDC_TIMER_11_BIT // 11-bit resolution (0 -> 2047)
 
 // --- GIỚI HẠN AN TOÀN PHẦN CỨNG ---
-#define MAX_MOTOR_PWM 0.88f // Kẹp trần 88% chống sụt áp LDO
+#define MAX_MOTOR_PWM 0.85f // Kẹp trần 88% chống sụt áp LDO
 #define MIN_MOTOR_PWM 0.05f // Xung Idle nhỏ nhất (5%)
-#define MAX_PWM_SLEW_RATE (8.0f)
-#define UNSTICK_ALTITUDE_M 0.08f // Ngưỡng rời sàn 3cm
+#define MAX_PWM_SLEW_RATE 8.0f
+#define UNSTICK_ALTITUDE_M 0.10f // Ngưỡng rời sàn
 #define FAILSAFE_TIMEOUT_MS 500  // Timeout ngắt UDP (ms)
 
-#define MOTOR_ARM_IDLE_THRUST 0.10f
-#define HOVER_BASE_THRUST 0.65f
-#define TAKEOFF_PULSE_THRUST 0.75f
+#define MOTOR_ARM_IDLE_THRUST 0.08f
+#define HOVER_BASE_THRUST 0.54f // Hoàn về 0.50: lực hover thực ~0.50 (log 200518 chỉ lên 0.15m với base 0.44)
+#define TAKEOFF_PULSE_THRUST 0.55f
 
 typedef struct
 {
@@ -40,4 +40,9 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
 void flight_control_disarm_motors(void);
 void flight_control_get_motors(float motors[4]);
 void flight_control_get_debug(flight_ctrl_debug_t *out_debug);
+
+// --- PID TUNING ONLINE (không cần build lại) ---
+// param_id: 0..40 (xem flight_control.c). Trả về 0 nếu OK, -1 nếu id sai.
+int flight_control_set_param(uint8_t param_id, float value);
+float flight_control_get_param(uint8_t param_id);
 #endif // FLIGHT_CONTROL_H

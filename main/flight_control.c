@@ -1,5 +1,7 @@
 #include "flight_control.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "relay_autotune.h"
 #include <math.h>
 
 #define RAD_TO_DEG (180.0f / 3.1415926535f)
@@ -18,9 +20,22 @@ typedef struct
 static float s_current_motor_targets[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 // Các bộ điều khiển PID phân tầng
 static pid_t pid_alt_pos, pid_alt_vel;
+static pid_t pid_pos_x, pid_pos_y;
 static pid_t pid_vel_x, pid_vel_y;
 static pid_t pid_angle_roll, pid_angle_pitch;
 static pid_t pid_rate_roll, pid_rate_pitch, pid_rate_yaw;
+
+// Relay Feedback Auto-Tuner (ArduPilot/Betaflight style)
+static relay_autotune_t s_autotune;
+static bool s_autotune_apply_pending = false;
+
+// Trim cố định bù mô-men lệch cơ khí (âm roll = đẩy bên phải lên, chống nghiêng phải)
+static float s_roll_trim = -0.08f;
+static float s_pitch_trim = 0.0f;
+
+// Vị trí tham chiếu cho pos hold (chốt lúc cất cánh)
+static float s_pos_ref_x = 0.0f, s_pos_ref_y = 0.0f;
+static bool s_pos_ref_set = false;
 
 static float s_motor_pwm[4] = {0.0f};
 static float s_inverted_timer = 0.0f; // Bộ đếm thời gian lật ngửa
@@ -30,26 +45,38 @@ static flight_ctrl_debug_t s_debug_data = {0};
 // --- THUẬT TOÁN PID COMPUTATION ĐÃ NÂNG CẤP BỘ LỌC D-TERM LPF ---
 static inline float pid_compute(pid_t *pid, float setpoint, float input, float dt)
 {
+    if (dt < 0.0005f || dt > 0.02f)
+    {                                    // reject bad dt
+        return pid->i_term + pid->d_lpf; // keep previous output roughly
+    }
+
     float error = setpoint - input;
 
-    // 1. Proportional (P-term)
+    // P-term
     float p_out = pid->kp * error;
 
-    // 2. Integral (I-term) với Anti-Windup
+    // I-term với anti-windup (kẹp trực tiếp theo i_max)
+    // BUG FIX: trước đây chia i_max/ki (≈200) khiến i_term gần như không bị giới hạn → windup.
     pid->i_term += pid->ki * error * dt;
     if (pid->i_term > pid->i_max)
         pid->i_term = pid->i_max;
     if (pid->i_term < -pid->i_max)
         pid->i_term = -pid->i_max;
 
-    // 3. Derivative (D-term) trên Input + LPF 40Hz (Alpha = 0.2f)
+    // D-term trên MEASUREMENT (không phải error) để tránh derivative kick
     float d_raw = -pid->kd * (input - pid->last_input) / dt;
     pid->last_input = input;
 
-    // Lọc hạ thông (Low-Pass Filter) loại bỏ nhiễu tần số cao từ động cơ
-    pid->d_lpf += 0.2f * (d_raw - pid->d_lpf);
+    // LPF alpha=0.15 @ 500Hz → fc ≈ 12Hz (chặn nhiễu motor mạnh hơn)
+    pid->d_lpf += 0.15f * (d_raw - pid->d_lpf);
 
-    // 4. Tổng hợp Output
+    // Clamp D-term cứng (0.05 của max torque)
+    if (pid->d_lpf > 0.05f)
+        pid->d_lpf = 0.05f;
+    if (pid->d_lpf < -0.05f)
+        pid->d_lpf = -0.05f;
+
+    // Tổng hợp
     float output = p_out + pid->i_term + pid->d_lpf;
     if (output > pid->out_max)
         output = pid->out_max;
@@ -93,27 +120,27 @@ void flight_control_init(void)
 
     // 2. CẤU HÌNH BỘ THAM SỐ PID TỐI ƯU (CHUẨN XINWEI E1)
 
-    // --- TẦNG 1: Phân tầng Cao độ Z (Giới hạn thrust_offset tối đa +15% PWM) ---
-    pid_alt_pos = (pid_t){.kp = 2.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 0.35f};
-    pid_alt_vel = (pid_t){.kp = 0.40f, .ki = 0.05f, .kd = 0.02f, .i_max = 0.10f, .out_max = 0.15f};
+    // ============ TẦNG 4: RATE PID (VÒNG TRONG CÙNG) ============
+    // Giá trị đã bay được 0.26m (log 180622): kp thấp tránh lật, I bù mô-men lệch.
+    // Tăng ki 0.001 -> 0.003: bù mô-men lệch nhanh hơn (log 070719 nghiêng +13° do I quá chậm).
+    pid_rate_roll = (pid_t){.kp = 0.0008f, .ki = 0.003f, .kd = 0.0003f, .i_max = 0.08f, .out_max = 0.20f};
+    pid_rate_pitch = (pid_t){.kp = 0.0008f, .ki = 0.003f, .kd = 0.0003f, .i_max = 0.08f, .out_max = 0.20f};
+    pid_rate_yaw = (pid_t){.kp = 0.010f, .ki = 0.001f, .kd = 0.000000f, .i_max = 0.15f, .out_max = 0.40f};
 
-    // --- TẦNG 2: Vận tốc ngang Optical Flow (Nâng góc nghiêng mục tiêu lên 10 deg để hãm đà tốt) ---
-    // pid_vel_x = (pid_t){.kp = 3.5f, .ki = 0.10f, .kd = 0.05f, .i_max = 2.0f, .out_max = 10.0f};
-    // pid_vel_y = (pid_t){.kp = 3.5f, .ki = 0.10f, .kd = 0.05f, .i_max = 2.0f, .out_max = 10.0f};
-    pid_vel_x = (pid_t){.kp = 0.80f, .ki = 0.00f, .kd = 0.000f, .i_max = 0.0f, .out_max = 4.0f};
-    pid_vel_y = (pid_t){.kp = 0.80f, .ki = 0.00f, .kd = 0.000f, .i_max = 0.0f, .out_max = 4.0f};
+    // Khởi tạo bộ tự hiệu chỉnh mờ cho rate roll/pitch (bám quanh hệ số nền trên)
 
-    // --- TẦNG 3: Góc nghiêng Attitude (Angle -> Rate Target max 180 deg/s) ---
-    pid_angle_roll = (pid_t){.kp = 7.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 180.0f};
-    pid_angle_pitch = (pid_t){.kp = 7.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 180.0f};
-
-    // --- TẦNG 4: Tốc độ góc Attitude Rate (Siêu kẹp biên Yaw out_max = 0.08f) ---
-    // pid_rate_roll = (pid_t){.kp = 0.0016f, .ki = 0.0004f, .kd = 0.000030f, .i_max = 0.08f, .out_max = 0.25f};
-    // pid_rate_pitch = (pid_t){.kp = 0.0016f, .ki = 0.0004f, .kd = 0.000030f, .i_max = 0.08f, .out_max = 0.25f};
-    pid_rate_roll = (pid_t){.kp = 0.0022f, .ki = 0.0005f, .kd = 0.000040f, .i_max = 0.10f, .out_max = 0.30f};
-    pid_rate_pitch = (pid_t){.kp = 0.0022f, .ki = 0.0005f, .kd = 0.000040f, .i_max = 0.10f, .out_max = 0.30f};
-    pid_rate_yaw = (pid_t){.kp = 0.0025f, .ki = 0.0001f, .kd = 0.000000f, .i_max = 0.04f, .out_max = 0.08f};
-
+    // ============ TẦNG 3: ANGLE PID (GÓC NGHIÊNG → RATE MỤC TIÊU) ============
+    pid_angle_roll = (pid_t){.kp = 1.5f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 80.0f};
+    pid_angle_pitch = (pid_t){.kp = 1.5f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 80.0f};
+    // ============ TẦNG 2: VELOCITY PID (POS HOLD OPTICAL FLOW) ============
+    pid_vel_x = (pid_t){.kp = 5.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 8.0f};
+    pid_vel_y = (pid_t){.kp = 5.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 8.0f};
+    // ============ TẦNG 1.5: POSITION PID (KÉO VỀ ĐIỂM XUẤT PHÁT) ============
+    pid_pos_x = (pid_t){.kp = 1.0f, .ki = 0.15f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.5f};
+    pid_pos_y = (pid_t){.kp = 1.0f, .ki = 0.15f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.5f};
+    // ============ TẦNG ALT ============
+    pid_alt_pos = (pid_t){.kp = 0.3f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 0.15f};
+    pid_alt_vel = (pid_t){.kp = 0.60f, .ki = 0.02f, .kd = 0.05f, .i_max = 0.10f, .out_max = 0.15f};
     ESP_LOGI(TAG, "LEDC Motors & LPF Filtered PID Controller Initialized");
     flight_control_disarm_motors();
 }
@@ -174,6 +201,27 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
         flight_control_disarm_motors();
         return;
     }
+    if (setpoint->motor_test_active)
+    {
+        float t = clampf(setpoint->motor_test_thrust, 0.0f, 0.5f);
+        uint8_t mask = setpoint->motor_test_mask;
+        if (mask == 0)
+            mask = 0x0F; // 0 = chạy cả 4
+        for (int i = 0; i < 4; i++)
+        {
+            float ti = (mask & (1u << i)) ? t : 0.0f;
+            s_motor_pwm[i] = ti;
+            uint32_t duty = (uint32_t)(ti * 2047.0f);
+            ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i, duty);
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i);
+        }
+        // Cập nhật debug để telemetry phản ánh đúng
+        s_debug_data.u_z = t;
+        s_debug_data.u_roll = 0.0f;
+        s_debug_data.u_pitch = 0.0f;
+        s_debug_data.u_yaw = 0.0f;
+        return; // bỏ qua toàn bộ logic bay
+    }
 
     // === BẢO VỆ 2: INVERTED FAILSAFE (TÍNH THEO RADIAN ĐỒNG BỘ) ===
     float cos_tilt = cosf(state->roll_deg * DEG_TO_RAD) * cosf(state->pitch_deg * DEG_TO_RAD);
@@ -199,15 +247,15 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
         pid_reset(&pid_alt_vel);
     }
 
+    // === BẢO VỆ 4: RESET PID KHI CÒN TRÊN MẶT ĐẤT ===
+    // Chỉ reset vel/pos (đang tắt trên mặt đất). KHÔNG reset rate/angle để I-term của
+    // vòng rate được tích lũy bù mô-men lệch cố định (drone nghiêng phải +18° do lệch cơ khí).
     if (state->z < UNSTICK_ALTITUDE_M)
     {
         pid_reset(&pid_vel_x);
         pid_reset(&pid_vel_y);
-        pid_reset(&pid_angle_roll);
-        pid_reset(&pid_angle_pitch);
-        pid_reset(&pid_rate_roll);
-        pid_reset(&pid_rate_pitch);
-        pid_reset(&pid_rate_yaw);
+        s_filtered_target_pitch = 0.0f;
+        s_filtered_target_roll = 0.0f;
     }
 
     // === TẦNG 1: ALTITUDE CONTROL (ĐÃ PHỤC HỒI RAMPING THỜI GIAN THỰC) ===
@@ -215,7 +263,7 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
     {
         if (s_ramped_z_target < setpoint->z_target)
         {
-            s_ramped_z_target += 0.30f * dt; // Tăng 30cm/s khi cất cánh
+            s_ramped_z_target += 0.50f * dt; // Tăng 30cm/s khi cất cánh
             if (s_ramped_z_target > setpoint->z_target)
                 s_ramped_z_target = setpoint->z_target;
         }
@@ -242,50 +290,90 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
 
         target_thrust = HOVER_BASE_THRUST + thrust_offset;
 
-        // Bù góc nghiêng (Tilt Compensation)
+        // Tilt compensation
         float cos_roll = cosf(state->roll_deg * DEG_TO_RAD);
         float cos_pitch = cosf(state->pitch_deg * DEG_TO_RAD);
         float tilt_comp = cos_roll * cos_pitch;
-        if (tilt_comp < 0.707f)
-            tilt_comp = 0.707f;
+        if (tilt_comp < 0.85f)
+            tilt_comp = 0.85f; // giới hạn bù tối đa 15%
         target_thrust /= tilt_comp;
 
-        target_thrust = clampf(target_thrust, 0.05f, 0.60f);
-
-        // Khóa ga nền & Reset I-term khi rất sát đất (Z < 0.05m)
-        if (state->z < 0.05f)
+        // ============ TAKEOFF BOOST: THAY ĐỔI HOÀN TOÀN ============
+        // Boost NHỎ và giảm dần theo độ cao, không override clamp
+        if (state->z < UNSTICK_ALTITUDE_M)
         {
-            if (target_thrust > 0.25f)
-            {
-                target_thrust = 0.25f;
-            }
-            pid_reset(&pid_angle_roll);
-            pid_reset(&pid_angle_pitch);
-            pid_reset(&pid_rate_roll);
-            pid_reset(&pid_rate_pitch);
+            // Boost tỉ lệ nghịch với z: ở z=0 boost tối đa, ở z=8cm boost = 0
+            float boost_ratio = 1.0f - (state->z / UNSTICK_ALTITUDE_M);
+            float boost = 0.10f * boost_ratio; // boost nhẹ để không vọt quá vz_target (giảm nhấp nhô/hạ độ cao)
+            target_thrust += boost;
         }
+
+        // === CHỐNG HẠ ĐỘ CAO ===
+        // Khi còn dưới mục tiêu, không cho ga tụt dưới hover (tránh vòng vận tốc cắt ga quá tay làm drone rơi).
+        if (state->z < s_ramped_z_target)
+            target_thrust = fmaxf(target_thrust, HOVER_BASE_THRUST);
+
+        // === BÙ ĐIỆN ÁP PIN: TẠM THỜI COMMENT ===
+#if 0
+        // === BÙ ĐIỆN ÁP PIN (brushed motor mất lực khi pin tụt) ===
+        // Scale theo 4.2/V_bat (chu kỳ đọc ~200ms). Rất quan trọng với 1S LiPo.
+        static float s_vbat = 4.2f;
+        static uint32_t s_vbat_cnt = 0;
+        if (++s_vbat_cnt >= 50)
+        {
+            s_vbat_cnt = 0;
+            float v = battery_read_voltage();
+            if (v > 3.0f && v < 4.5f)
+                s_vbat = v;
+        }
+        float vbat_scale = 4.2f / s_vbat;
+        if (vbat_scale < 1.0f) vbat_scale = 1.0f;
+        if (vbat_scale > 1.45f) vbat_scale = 1.45f;
+        target_thrust *= vbat_scale;
+
+#endif
+        // Clamp SAU CÙNG (bao gồm cả boost)
+        target_thrust = clampf(target_thrust, 0.05f, 0.85f);
     }
     else
     {
         pid_reset(&pid_alt_vel);
-        target_thrust = 0.06f; // Ga Idle 6% khi ở mặt đất
+        target_thrust = 0.06f;
     }
 
-    // === TẦNG 2: POSHOLD OPTICAL FLOW ===
+    // === TẦNG 2: POS HOLD (POSITION → VELOCITY → ANGLE) ===
     float target_pitch_deg = 0.0f;
     float target_roll_deg = 0.0f;
 
-    if (state->z > UNSTICK_ALTITUDE_M)
+    if (state->z >= (UNSTICK_ALTITUDE_M - 0.03))
     {
-        target_pitch_deg = pid_compute(&pid_vel_x, setpoint->vx_target, state->vx, dt);
-        target_roll_deg = pid_compute(&pid_vel_y, setpoint->vy_target, state->vy, dt);
+        // Chốt vị trí tham chiếu khi mới rời mặt đất
+        if (!s_pos_ref_set)
+        {
+            s_pos_ref_x = state->x;
+            s_pos_ref_y = state->y;
+            s_pos_ref_set = true;
+        }
+        // Vị trí → vận tốc mục tiêu (kéo drone về điểm xuất phát)
+        float pos_vx = pid_compute(&pid_pos_x, s_pos_ref_x, state->x, dt);
+        float pos_vy = pid_compute(&pid_pos_y, s_pos_ref_y, state->y, dt);
+        // Vận tốc mục tiêu = pos hold + lệnh người dùng
+        float vx_cmd = pos_vx + setpoint->vx_target;
+        float vy_cmd = pos_vy + setpoint->vy_target;
+        // Vận tốc → góc nghiêng
+        target_pitch_deg = pid_compute(&pid_vel_x, vx_cmd, state->vx, dt);
+        target_roll_deg = pid_compute(&pid_vel_y, vy_cmd, state->vy, dt);
     }
     else
     {
         pid_reset(&pid_vel_x);
         pid_reset(&pid_vel_y);
+        pid_reset(&pid_pos_x);
+        pid_reset(&pid_pos_y);
+        s_pos_ref_set = false;
+        s_filtered_target_pitch = 0.0f;
+        s_filtered_target_roll = 0.0f;
     }
-
     s_filtered_target_pitch += 0.15f * (target_pitch_deg - s_filtered_target_pitch);
     s_filtered_target_roll += 0.15f * (target_roll_deg - s_filtered_target_roll);
 
@@ -301,16 +389,90 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
 
     float u_roll = pid_compute(&pid_rate_roll, target_rate_roll, roll_rate_deg, dt);
     float u_pitch = pid_compute(&pid_rate_pitch, target_rate_pitch, pitch_rate_deg, dt);
+    // da chinh sua nguoc dau
     float u_yaw = pid_compute(&pid_rate_yaw, target_rate_yaw, yaw_rate_deg, dt);
 
-    u_yaw = clampf(u_yaw, -0.10f, 0.10f);
+    // === RELAY FEEDBACK AUTO-TUNE: TẠM THỜI COMMENT (cánh cong) ===
+#if 0
+    // === RELAY FEEDBACK AUTO-TUNE ===
+    // Thay PID của trục đang tune bằng relay bang-bang để đo Tu, a -> tính Kp,Ki,Kd.
+    uint32_t now_us = (uint32_t)esp_timer_get_time();
+    if (s_autotune.active)
+    {
+        float gr = (s_autotune.axis == 0) ? roll_rate_deg
+                                          : (s_autotune.axis == 1 ? pitch_rate_deg : yaw_rate_deg);
+        float relay_out = relay_autotune_update(&s_autotune, gr, now_us);
+        if (s_autotune.axis == 0)
+            u_roll = relay_out;
+        else if (s_autotune.axis == 1)
+            u_pitch = relay_out;
+        else
+            u_yaw = relay_out;
+    }
+    // Khi đủ 5 chu kỳ: áp hệ số vừa tính vào PID của trục đó
+    if (s_autotune.done && s_autotune_apply_pending)
+    {
+        if (s_autotune.axis == 0)
+        {
+            pid_rate_roll.kp = s_autotune.Kp;
+            pid_rate_roll.ki = s_autotune.Ki;
+            pid_rate_roll.kd = s_autotune.Kd;
+        }
+        else if (s_autotune.axis == 1)
+        {
+            pid_rate_pitch.kp = s_autotune.Kp;
+            pid_rate_pitch.ki = s_autotune.Ki;
+            pid_rate_pitch.kd = s_autotune.Kd;
+        }
+        else
+        {
+            pid_rate_yaw.kp = s_autotune.Kp;
+            pid_rate_yaw.ki = s_autotune.Ki;
+            pid_rate_yaw.kd = s_autotune.Kd;
+        }
+        s_autotune_apply_pending = false;
+        pid_reset(&pid_rate_roll);
+        pid_reset(&pid_rate_pitch);
+        pid_reset(&pid_rate_yaw);
+        ESP_LOGI(TAG, "AUTOTUNE axis=%d Tu=%.3fs a=%.1f Ku=%.6f -> Kp=%.6f Ki=%.6f Kd=%.6f",
+                 s_autotune.axis, s_autotune.Tu, s_autotune.a, s_autotune.Ku,
+                 s_autotune.Kp, s_autotune.Ki, s_autotune.Kd);
+    }
+
+#endif
+    u_yaw = clampf(u_yaw, -0.40f, 0.40f);
+    // Thêm ngay trước khi cộng vào target_thrust:
+    u_roll = clampf(u_roll, -0.20f, 0.20f);
+    u_pitch = clampf(u_pitch, -0.20f, 0.20f);
+
+    // === GIỚI HẠN VI SAI THÍCH NGHI ===
+    // - Gần cân bằng (|roll|,|pitch| < 12°) VÀ còn trên sàn: kẹp ±0.08 để 4 motor đều -> nhấc lên.
+    // - Đã nghiêng lớn (>12°) hoặc trên không: cho ±0.20 để đủ mô-men hồi phục (log 110647 kẹt +71° do bị kẹp 0.08).
+    // - Yaw: ±0.35 để đủ chống xoay.
+    {
+        float diff_limit;
+        bool near_level = (fabsf(state->roll_deg) < 12.0f && fabsf(state->pitch_deg) < 12.0f);
+        if (state->z < UNSTICK_ALTITUDE_M && near_level)
+            diff_limit = 0.08f;
+        else
+            diff_limit = 0.20f;
+        u_roll = clampf(u_roll, -diff_limit, diff_limit);
+        u_pitch = clampf(u_pitch, -diff_limit, diff_limit);
+        u_yaw = clampf(u_yaw, -0.35f, 0.35f);
+    }
+
+    // === BÙ MÔ-MEN LỆCH CƠ KHÍ (roll/pitch trim) ===
+    // Thêm sau khi kẹp để trim luôn có hiệu lực (không bị clamp).
+    u_roll += s_roll_trim;
+    u_pitch += s_pitch_trim;
 
     // === TẦNG 5: MOTOR MIXER MATRIX ===
+    // Khôi phục cấu hình 180622 (bay tốt): +u_yaw -> M2/M4 (CW) tăng, đi cặp gz_body=+gz_filt.
     float motor_targets[4];
-    motor_targets[0] = target_thrust - u_pitch - u_roll + u_yaw; // M1 CCW (Front-Right)
-    motor_targets[1] = target_thrust + u_pitch - u_roll - u_yaw; // M2 CW  (Rear-Right)
-    motor_targets[2] = target_thrust + u_pitch + u_roll + u_yaw; // M3 CCW (Rear-Left)
-    motor_targets[3] = target_thrust - u_pitch + u_roll - u_yaw; // M4 CW  (Front-Left)
+    motor_targets[0] = target_thrust - u_pitch - u_roll - u_yaw; // M1 CCW (Front-Right)
+    motor_targets[1] = target_thrust + u_pitch - u_roll + u_yaw; // M2 CW  (Rear-Right)
+    motor_targets[2] = target_thrust + u_pitch + u_roll - u_yaw; // M3 CCW (Rear-Left)
+    motor_targets[3] = target_thrust - u_pitch + u_roll + u_yaw; // M4 CW  (Front-Left)
 
     // === CHỐNG BÃO HÒA MIXER (MOTOR DESATURATION) ===
     float max_motor = motor_targets[0];
@@ -371,4 +533,202 @@ void flight_control_get_debug(flight_ctrl_debug_t *out_debug)
 {
     if (out_debug)
         *out_debug = s_debug_data;
+}
+// ============================================================================
+// PID TUNING ONLINE — đổi hệ số PID ngay lúc chạy qua UDP (không cần flash lại)
+// param_id -> {pid, trường}: 0..40. Xem bảng in ra bởi pid_tune.py (lệnh list).
+// ============================================================================
+int flight_control_set_param(uint8_t id, float v)
+{
+    switch (id)
+    {
+    // ----- RATE ROLL -----
+    case 0:
+        pid_rate_roll.kp = v;
+        break;
+    case 1:
+        pid_rate_roll.ki = v;
+        break;
+    case 2:
+        pid_rate_roll.kd = v;
+        break;
+    case 3:
+        pid_rate_roll.i_max = v;
+        break;
+    case 4:
+        pid_rate_roll.out_max = v;
+        break;
+    // ----- RATE PITCH -----
+    case 5:
+        pid_rate_pitch.kp = v;
+        break;
+    case 6:
+        pid_rate_pitch.ki = v;
+        break;
+    case 7:
+        pid_rate_pitch.kd = v;
+        break;
+    case 8:
+        pid_rate_pitch.i_max = v;
+        break;
+    case 9:
+        pid_rate_pitch.out_max = v;
+        break;
+    // ----- RATE YAW -----
+    case 10:
+        pid_rate_yaw.kp = v;
+        break;
+    case 11:
+        pid_rate_yaw.ki = v;
+        break;
+    case 12:
+        pid_rate_yaw.i_max = v;
+        break;
+    case 13:
+        pid_rate_yaw.out_max = v;
+        break;
+    // ----- ANGLE ROLL / PITCH -----
+    case 14:
+        pid_angle_roll.kp = v;
+        break;
+    case 15:
+        pid_angle_roll.out_max = v;
+        break;
+    case 16:
+        pid_angle_pitch.kp = v;
+        break;
+    case 17:
+        pid_angle_pitch.out_max = v;
+        break;
+    // ----- POSITION X / Y -----
+    case 18:
+        pid_pos_x.kp = v;
+        break;
+    case 19:
+        pid_pos_x.ki = v;
+        break;
+    case 20:
+        pid_pos_y.kp = v;
+        break;
+    case 21:
+        pid_pos_y.ki = v;
+        break;
+    // ----- VELOCITY X / Y -----
+    case 22:
+        pid_vel_x.kp = v;
+        break;
+    case 23:
+        pid_vel_y.kp = v;
+        break;
+    // ----- ALTITUDE -----
+    case 24:
+        pid_alt_pos.kp = v;
+        break;
+    case 25:
+        pid_alt_pos.out_max = v;
+        break;
+    case 26:
+        pid_alt_vel.kp = v;
+        break;
+    case 27:
+        pid_alt_vel.ki = v;
+        break;
+    case 28:
+        s_roll_trim = v;
+        break;
+    case 29:
+        s_pitch_trim = v;
+        break;
+    // ---- Relay Auto-Tune commands: TẠM THỜI COMMENT ----
+#if 0
+    case 100:
+        relay_autotune_reset(&s_autotune, 0, v);
+        s_autotune_apply_pending = true;
+        break;
+    case 101:
+        relay_autotune_reset(&s_autotune, 1, v);
+        s_autotune_apply_pending = true;
+        break;
+    case 102:
+        relay_autotune_reset(&s_autotune, 2, v);
+        s_autotune_apply_pending = true;
+        break;
+    case 103:
+        s_autotune.active = false;
+        s_autotune_apply_pending = false;
+        break;
+#endif
+    default:
+        return -1;
+    }
+    return 0;
+}
+
+float flight_control_get_param(uint8_t id)
+{
+    switch (id)
+    {
+    case 0:
+        return pid_rate_roll.kp;
+    case 1:
+        return pid_rate_roll.ki;
+    case 2:
+        return pid_rate_roll.kd;
+    case 3:
+        return pid_rate_roll.i_max;
+    case 4:
+        return pid_rate_roll.out_max;
+    case 5:
+        return pid_rate_pitch.kp;
+    case 6:
+        return pid_rate_pitch.ki;
+    case 7:
+        return pid_rate_pitch.kd;
+    case 8:
+        return pid_rate_pitch.i_max;
+    case 9:
+        return pid_rate_pitch.out_max;
+    case 10:
+        return pid_rate_yaw.kp;
+    case 11:
+        return pid_rate_yaw.ki;
+    case 12:
+        return pid_rate_yaw.i_max;
+    case 13:
+        return pid_rate_yaw.out_max;
+    case 14:
+        return pid_angle_roll.kp;
+    case 15:
+        return pid_angle_roll.out_max;
+    case 16:
+        return pid_angle_pitch.kp;
+    case 17:
+        return pid_angle_pitch.out_max;
+    case 18:
+        return pid_pos_x.kp;
+    case 19:
+        return pid_pos_x.ki;
+    case 20:
+        return pid_pos_y.kp;
+    case 21:
+        return pid_pos_y.ki;
+    case 22:
+        return pid_vel_x.kp;
+    case 23:
+        return pid_vel_y.kp;
+    case 24:
+        return pid_alt_pos.kp;
+    case 25:
+        return pid_alt_pos.out_max;
+    case 26:
+        return pid_alt_vel.kp;
+    case 27:
+        return pid_alt_vel.ki;
+    case 28:
+        return s_roll_trim;
+    case 29:
+        return s_pitch_trim;
+    default:
+        return 0.0f;
+    }
 }

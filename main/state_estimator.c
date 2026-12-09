@@ -19,7 +19,7 @@
 #include "maholy.h"
 #include "altitude_filter.h"
 #include "flow_filter.h"
-
+#include "flight_control.h"
 static const char *TAG = "STATE_ESTIMATOR";
 
 // --- HẰNG SỐ ĐƠN VỊ & NGƯỠNG KHỬ NHIỄU ---
@@ -32,7 +32,10 @@ static const char *TAG = "STATE_ESTIMATOR";
 #define ACCEL_BIAS_X (+0.0108f)
 #define ACCEL_BIAS_Y (+0.0058f)
 #define ACCEL_BIAS_Z (+0.0586f)
-
+// static const float k_bias[3] = {227.500f, -110.000f, 919.500f};
+// static const float k_scale[3] = {16351.500f, 16367.000f, 16430.500f};
+static const float k_bias[3] = {227.500f / 16384.0f, -110.000f / 16384.0f, 919.500f / 16384.0f};       // {0.01388f, -0.00671f, 0.05612f}
+static const float k_scale[3] = {16351.500f / 16384.0f, 16367.000f / 16384.0f, 16430.500f / 16384.0f}; // {0.99801f, 0.99896f, 1.00284f}
 // --- BIAS GYRO ĐỘNG ---
 static float s_gyro_bias_x = -0.0009f;
 static float s_gyro_bias_y = +0.0138f;
@@ -170,6 +173,7 @@ static void mpu6500_read_task(void *pvParameters)
     int64_t last_time = esp_timer_get_time();
 
     float accum_gx = 0.0f, accum_gy = 0.0f, accum_gz = 0.0f;
+    float accum_gx2 = 0.0f, accum_gy2 = 0.0f, accum_gz2 = 0.0f;
     int calib_count = 0;
 
     // Biến tích lũy gia tốc để hạ tần số EKF xuống 50Hz (nhẹ CPU)
@@ -186,37 +190,63 @@ static void mpu6500_read_task(void *pvParameters)
             if (dt <= 0.0f || dt > 0.05f)
                 dt = 0.004f; // 250Hz
 
-            // CALIB GYRO ĐỘNG (250 MẪU ~ 1.0 GIÂY)
+            // CALIB GYRO ĐỘNG (250 MẪU ~ 1.0 GIÂY) + KIỂM TRA PHƯƠNG SAI
             if (s_calib_requested)
             {
-                accum_gx += gyro[0] * DEG_TO_RAD;
-                accum_gy += gyro[1] * DEG_TO_RAD;
-                accum_gz += gyro[2] * DEG_TO_RAD;
+                float gx_s = gyro[0] * DEG_TO_RAD;
+                float gy_s = gyro[1] * DEG_TO_RAD;
+                float gz_s = gyro[2] * DEG_TO_RAD;
+                accum_gx += gx_s;
+                accum_gy += gy_s;
+                accum_gz += gz_s;
+                accum_gx2 += gx_s * gx_s;
+                accum_gy2 += gy_s * gy_s;
+                accum_gz2 += gz_s * gz_s;
                 calib_count++;
 
                 if (calib_count >= 250)
                 {
-                    s_gyro_bias_x = accum_gx / 250.0f;
-                    s_gyro_bias_y = accum_gy / 250.0f;
-                    s_gyro_bias_z = accum_gz / 250.0f;
+                    float mx = accum_gx / (float)calib_count;
+                    float my = accum_gy / (float)calib_count;
+                    float mz = accum_gz / (float)calib_count;
+                    float varx = accum_gx2 / (float)calib_count - mx * mx;
+                    float vary = accum_gy2 / (float)calib_count - my * my;
+                    float varz = accum_gz2 / (float)calib_count - mz * mz;
 
-                    accum_gx = accum_gy = accum_gz = 0.0f;
-                    calib_count = 0;
-
-                    mahony_init();
-                    altitude_filter_init(0.0f);
-                    flow_filter_init();
-
-                    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(10)) == pdTRUE)
+                    // Ngưỡng phương sai (~0.1 rad/s = 5.7°/s). Vượt ngưỡng => drone đang
+                    // rung/chuyển động => TỪ CHỐI, không lấy bias sai (giống ESP-Drone).
+                    const float VAR_TH = 0.01f;
+                    if (varx < VAR_TH && vary < VAR_TH && varz < VAR_TH)
                     {
-                        bool init_flag = s_uav_state.is_initialized;
-                        memset(&s_uav_state, 0, sizeof(uav_state_t));
-                        s_uav_state.is_initialized = init_flag;
-                        xSemaphoreGive(s_state_mutex);
+                        s_gyro_bias_x = mx;
+                        s_gyro_bias_y = my;
+                        s_gyro_bias_z = mz;
+
+                        mahony_init();
+                        altitude_filter_init(0.0f);
+                        flow_filter_init();
+
+                        if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(10)) == pdTRUE)
+                        {
+                            bool init_flag = s_uav_state.is_initialized;
+                            memset(&s_uav_state, 0, sizeof(uav_state_t));
+                            s_uav_state.is_initialized = init_flag;
+                            xSemaphoreGive(s_state_mutex);
+                        }
+
+                        s_calib_requested = false;
+                        s_calib_done = true;
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Calib REJECTED - drone dang rung/chuyen dong (var %.4f/%.4f/%.4f). Giu yen!",
+                                 varx, vary, varz);
                     }
 
-                    s_calib_requested = false;
-                    s_calib_done = true;
+                    // Dù chấp nhận hay từ chối đều reset bộ tích lũy để đo lại
+                    accum_gx = accum_gy = accum_gz = 0.0f;
+                    accum_gx2 = accum_gy2 = accum_gz2 = 0.0f;
+                    calib_count = 0;
                 }
 
                 vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(4));
@@ -239,33 +269,89 @@ static void mpu6500_read_task(void *pvParameters)
             // float gx_body = gy_raw;
             // float gy_body = -gx_raw;
             // float gz_body = -gz_raw;
+            // ============ ACCEL LPF MỚI ============
+            // alpha=0.30 @ 250Hz → fc ≈ 14Hz, chặn rung động motor
+            static float ax_lpf = 0.0f, ay_lpf = 0.0f, az_lpf = 0.0f;
+            static bool acc_lpf_init = false;
+            const float ACC_LPF_ALPHA = 0.30f;
 
-            float ax_imu_cal = accel[0] - ACCEL_BIAS_X;
-            float ay_imu_cal = accel[1] - ACCEL_BIAS_Y;
-            float az_imu_cal = accel[2] - ACCEL_BIAS_Z;
-
+            if (!acc_lpf_init)
+            {
+                ax_lpf = accel[0];
+                ay_lpf = accel[1];
+                az_lpf = accel[2];
+                acc_lpf_init = true;
+            }
+            else
+            {
+                ax_lpf += ACC_LPF_ALPHA * (accel[0] - ax_lpf);
+                ay_lpf += ACC_LPF_ALPHA * (accel[1] - ay_lpf);
+                az_lpf += ACC_LPF_ALPHA * (accel[2] - az_lpf);
+                // printf("LPF: %.3fg, %.3fg, %.3fg\n", ax_lpf, ay_lpf, az_lpf);
+            }
+            // // Sau đó dùng ax_lpf/ay_lpf/az_lpf thay accel[] khi tính bias:
+            // float ax_imu_cal = ax_lpf - ACCEL_BIAS_X;
+            // float ay_imu_cal = ay_lpf - ACCEL_BIAS_Y;
+            // float az_imu_cal = az_lpf - ACCEL_BIAS_Z;
+            float ax_imu_cal = (ax_lpf - k_bias[0]) / k_scale[0];
+            float ay_imu_cal = (ay_lpf - k_bias[1]) / k_scale[1];
+            float az_imu_cal = (az_lpf - k_bias[2]) / k_scale[2];
+            // ESP_LOGI("ACCEL:", "%.2f g, %.2f g, %.2f g", ax_imu_cal, ay_imu_cal, az_imu_cal);
             float gx_raw = (gyro[0] * DEG_TO_RAD) - s_gyro_bias_x;
             float gy_raw = (gyro[1] * DEG_TO_RAD) - s_gyro_bias_y;
             float gz_raw = (gyro[2] * DEG_TO_RAD) - s_gyro_bias_z;
-
+            static float gx_filt = 0.0f, gy_filt = 0.0f, gz_filt = 0.0f;
+            // alpha=0.55 @ 250Hz → fc ≈ 35Hz (đủ chặn nhiễu, không trễ pha)
+            // Từ 0.6f giảm xuống 0.4f
+            gx_filt += 0.4f * (gx_raw - gx_filt);
+            gy_filt += 0.4f * (gy_raw - gy_filt);
+            gz_filt += 0.4f * (gz_raw - gz_filt);
             // --- Chuyển sang hệ Body FRD (X: Tiến, Y: Phải, Z: Xuống) ---
 
             // Gia tốc:
-            float ax_body = ay_imu_cal;  // X_body = Forward
-            float ay_body = ax_imu_cal;  // Y_body = Right (đổi dấu từ -ax_imu thành +ax_imu)
-            float az_body = -az_imu_cal; // Z_body = Down  (đổi dấu thành -az_imu)
+            // --- Chuyển sang hệ Body FRD chuẩn (X: Tiến, Y: Phải, Z: Phản lực trọng lực +1g) ---
 
-            // Vận tốc góc (Áp dụng chính xác cùng ma trận xoay):
-            float gx_body = gy_raw;
-            float gy_body = gx_raw; // Đổi dấu từ -gx_raw thành +gx_raw
-            float gz_body = -gz_raw;
+            // 1. Gia tốc:
+            float ax_body = ay_imu_cal;  // Chúi đầu (ay_imu < 0)  => ax_body < 0 => Mahony tính Pitch = -ax_body > 0 (+)
+            float ay_body = -ax_imu_cal; // Nghiêng phải (ax_imu < 0) => ay_body > 0 => Mahony tính Roll = +ay_body > 0 (+)
+            float az_body = az_imu_cal;  // Nằm phẳng trên bàn    => az_body = +1.0g
+
+            // 2. Vận tốc góc Gyro (Cùng ma trận xoay với Gia tốc):
+            // Tốc độ thay đổi Quaternion: d(q2)/dt ≈ 0.5 * gy_body => gy_body cùng dấu với d(Pitch)/dt
+            float gx_body = gy_filt;  // Roll Rate  (Nghiêng sang Phải => gx_body > 0)
+            float gy_body = -gx_filt; // Pitch Rate (Chúi đầu xuống    => gy_body > 0)
+            // KHÔI PHỤC cấu hình đã bay tốt (log 180622): gz_body=+gz_filt đi cặp với mixer M2/M4.
+            // Cặp gz_body=-gz + mixer M1/M3 gây hồi tiếp dương (log 105716: gz -281°/s).
+            float gz_body = gz_filt; // Yaw Rate
+            // ESP_LOGI("ACC", "(%.2f, %.2f, %.2f)", gx_body, gy_body, gz_body);
 
             float gx_mahony = (fabsf(gx_body) < GYRO_DEADBAND_RAD) ? 0.0f : gx_body;
             float gy_mahony = (fabsf(gy_body) < GYRO_DEADBAND_RAD) ? 0.0f : gy_body;
             float gz_mahony = (fabsf(gz_body) < GYRO_DEADBAND_RAD) ? 0.0f : gz_body;
-
             // 1. MAHONY AHRS UPDATE (CHẠY ĐỦ 250Hz ĐỂ ĐỦ GÓC NGHIÊNG MỚI NHẤT CHO PID)
             ahrs_state_t temp_ahrs;
+
+            float motor_targets[4];
+            flight_control_get_motors(motor_targets);
+            float motor_total = motor_targets[0] + motor_targets[1] + motor_targets[2] + motor_targets[3];
+
+            // Motor tổng < 0.4 (~10% mỗi motor) → coi như chưa bay → tin accel 100%
+            // Motor tổng > 2.0 (~50% mỗi motor) → đang hover/bay → chỉ tin accel 30%
+            // Ở giữa → nội suy tuyến tính
+            float accel_trust;
+            if (motor_total < 0.4f)
+            {
+                accel_trust = 1.0f;
+            }
+            else if (motor_total > 2.0f)
+            {
+                accel_trust = 0.3f;
+            }
+            else
+            {
+                accel_trust = 1.0f - (motor_total - 0.4f) * (0.7f / 1.6f);
+            }
+            mahony_set_accel_weight(accel_trust);
             mahony_ahrs_update_6dof(gx_mahony, gy_mahony, gz_mahony,
                                     ax_body, ay_body, az_body,
                                     dt, &temp_ahrs);
@@ -275,9 +361,7 @@ static void mpu6500_read_task(void *pvParameters)
             float sin_p = sinf(temp_ahrs.pitch), cos_p = cosf(temp_ahrs.pitch);
             float sin_y = sinf(temp_ahrs.yaw), cos_y = cosf(temp_ahrs.yaw);
 
-            float az_world_g = -ax_body * sin_p + ay_body * sin_r * cos_p + az_body * cos_r * cos_p - 1.0f;
-            float az_world = az_world_g * GRAVITY_MSS;
-
+            float az_world = temp_ahrs.az_world;
             float ax_w_g = ax_body * cos_p * cos_y +
                            ay_body * (sin_r * sin_p * cos_y - cos_r * sin_y) +
                            az_body * (cos_r * sin_p * cos_y + sin_r * sin_y);
@@ -286,14 +370,15 @@ static void mpu6500_read_task(void *pvParameters)
                            ay_body * (sin_r * sin_p * sin_y + cos_r * cos_y) +
                            az_body * (cos_r * sin_p * sin_y - sin_r * cos_y);
 
-            float ax_world = ax_w_g * GRAVITY_MSS;
-            float ay_world = ay_w_g * GRAVITY_MSS;
+            float ax_world_raw = ax_w_g * GRAVITY_MSS;
+            float ay_world_raw = -ay_w_g * GRAVITY_MSS; // FIX: đảo dấu Y (nghiêng phải -> ay_world phải dương)
+            float ax_world = ax_world_raw;
+            float ay_world = ay_world_raw;
 
             if (fabsf(ax_world) < 0.15f)
                 ax_world = 0.0f;
             if (fabsf(ay_world) < 0.15f)
                 ay_world = 0.0f;
-
             // 2. TÍCH LŨY GIA TỐC VÀ DOWNSAMPLE EKF PREDICT XUỐNG 50Hz (5 VÒNG LẶP = 20ms)
             az_accum += az_world;
             ax_accum += ax_world;
@@ -325,6 +410,8 @@ static void mpu6500_read_task(void *pvParameters)
                 s_uav_state.gyro_x = gx_body;
                 s_uav_state.gyro_y = gy_body;
                 s_uav_state.gyro_z = gz_body;
+                s_uav_state.ax_world = ax_world_raw;
+                s_uav_state.ay_world = ay_world_raw;
                 xSemaphoreGive(s_state_mutex);
             }
         }
@@ -339,6 +426,7 @@ static void sensor_monitor_task(void *pvParameters)
 
     flow_filter_init();
     vl53l0xStartContinuous(&s_vl53_dev, 0);
+
     TickType_t xLastWakeTime = xTaskGetTickCount();
     int64_t last_time = esp_timer_get_time();
 
@@ -347,28 +435,45 @@ static void sensor_monitor_task(void *pvParameters)
         int64_t now = esp_timer_get_time();
         float dt_monitor = (float)(now - last_time) / 1000000.0f;
         last_time = now;
-        if (dt_monitor <= 0.0f || dt_monitor > 0.2f)
+
+        if (dt_monitor <= 0.001f || dt_monitor > 0.2f)
+        {
             dt_monitor = 0.05f;
+        }
 
         pmw3901ReadMotion(PMW3901_CS_PIN, &pmw_motion);
         distance_mm = vl53l0xReadRangeContinuousMillimeters(&s_vl53_dev);
 
-        float current_roll = 0.0f, current_pitch = 0.0f;
+        float current_roll = 0.0f, current_pitch = 0.0f, current_yaw = 0.0f;
         float current_gx = 0.0f, current_gy = 0.0f;
+        float raw_vx_flow = 0.0f, raw_vy_flow = 0.0f; // diagnostic (pre-EKF flow)
+        bool state_valid = false;
 
-        if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(3)) == pdTRUE)
+        // BỔ SUNG: Đọc thêm current_yaw (đơn vị: Radian)
+        if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(5)) == pdTRUE)
         {
             current_roll = s_uav_state.roll;
             current_pitch = s_uav_state.pitch;
-            current_gx = s_uav_state.gyro_x;
-            current_gy = s_uav_state.gyro_y;
+            current_yaw = s_uav_state.yaw;   // Radian
+            current_gx = s_uav_state.gyro_x; // Radian/s
+            current_gy = s_uav_state.gyro_y; // Radian/s
+            state_valid = true;
             xSemaphoreGive(s_state_mutex);
         }
 
+        // --- 1. LỌC CAO ĐỘ TOF VÀ BÙ GÓC NGHIÊNG ---
         if (distance_mm > 20 && distance_mm < 2000)
         {
             float z_raw_m = (float)distance_mm / 1000.0f;
-            float z_meas = z_raw_m * cosf(current_roll) * cosf(current_pitch);
+            float cos_r = cosf(current_roll);
+            float cos_p = cosf(current_pitch);
+
+            if (cos_r < 0.707f)
+                cos_r = 0.707f;
+            if (cos_p < 0.707f)
+                cos_p = 0.707f;
+
+            float z_meas = z_raw_m * cos_r * cos_p;
             altitude_filter_update(z_meas);
         }
 
@@ -376,20 +481,42 @@ static void sensor_monitor_task(void *pvParameters)
         float est_vz = altitude_filter_get_vz();
         float z_for_flow = (est_z < 0.05f) ? 0.05f : est_z;
 
-        if (pmw_motion.motionOccured)
+        // --- 2. PHƯƠNG ÁN A: TÍNH VẬN TỐC BODY -> XOAY SANG WORLD FRAME ---
+        if (state_valid)
         {
-            if (abs(pmw_motion.deltaX) < 300 && abs(pmw_motion.deltaY) < 300)
+            float vx_flow = 0.0f; // Body Frame
+            float vy_flow = 0.0f; // Body Frame
+
+            if (pmw_motion.motionOccured && pmw_motion.squal >= 15)
             {
-                float flow_rad_x = ((float)pmw_motion.deltaX * 0.0024f) / dt_monitor;
-                float flow_rad_y = ((float)pmw_motion.deltaY * 0.0024f) / dt_monitor;
+                if (abs(pmw_motion.deltaX) < 300 && abs(pmw_motion.deltaY) < 300)
+                {
+                    float flow_rad_x = ((float)pmw_motion.deltaX * 0.0024f) / dt_monitor;
+                    float flow_rad_y = ((float)pmw_motion.deltaY * 0.0024f) / dt_monitor;
 
-                float flow_trans_x = flow_rad_x + current_gy;
-                float flow_trans_y = flow_rad_y + current_gx;
+                    // De-rotation: Bù tốc độ góc Gyro ở Body Frame
+                    float flow_trans_x = flow_rad_x + current_gy;
+                    float flow_trans_y = flow_rad_y + current_gx;
 
-                float vx_flow = flow_trans_x * z_for_flow;
-                float vy_flow = flow_trans_y * z_for_flow;
+                    vx_flow = flow_trans_x * z_for_flow;
+                    vy_flow = flow_trans_y * z_for_flow;
+                }
+            }
 
-                flow_filter_update(vx_flow, vy_flow, pmw_motion.squal);
+            raw_vx_flow = vx_flow;
+            raw_vy_flow = vy_flow;
+
+            // CHÈN PHƯƠNG ÁN A Ở ĐÂY: Xoay vận tốc từ Body Frame sang World Frame theo Yaw
+            float cos_y = cosf(current_yaw);
+            float sin_y = sinf(current_yaw);
+
+            float vx_world_meas = vx_flow * cos_y - vy_flow * sin_y;
+            float vy_world_meas = vx_flow * sin_y + vy_flow * cos_y;
+
+            // BẮT BUỘC: Truyền vận tốc đã ở World Frame vào EKF Update
+            if (pmw_motion.squal >= 15)
+            {
+                flow_filter_update(vx_world_meas, vy_world_meas, pmw_motion.squal);
             }
         }
 
@@ -401,28 +528,32 @@ static void sensor_monitor_task(void *pvParameters)
         pos2d_estimate_t pos2d = {0};
         flow_filter_get_estimate(&pos2d);
 
-        if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(3)) == pdTRUE)
+        // --- 3. CẬP NHẬT TELEMETRY STATE (Tọa độ X, Y, Vx, Vy lúc này là World Frame) ---
+        if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(5)) == pdTRUE)
         {
             s_uav_state.z = est_z;
             s_uav_state.vz = est_vz;
             s_uav_state.dist_mm = distance_mm;
 
-            s_uav_state.x = pos2d.x;
-            s_uav_state.y = pos2d.y;
-            s_uav_state.vx = pos2d.vx;
-            s_uav_state.vy = pos2d.vy;
+            s_uav_state.x = pos2d.x;   // Pos X World (m)
+            s_uav_state.y = pos2d.y;   // Pos Y World (m)
+            s_uav_state.vx = pos2d.vx; // Vel X World (m/s)
+            s_uav_state.vy = pos2d.vy; // Vel Y World (m/s)
+            s_uav_state.flow_raw_vx = raw_vx_flow;
+            s_uav_state.flow_raw_vy = raw_vy_flow;
             s_uav_state.squal = pmw_motion.squal;
             xSemaphoreGive(s_state_mutex);
+            ESP_LOGI("CORR", "X = %.2f, Y = %.2f, Z = %.2f", est_z, pos2d.x, pos2d.y);
         }
 
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(50));
     }
 }
-
 // --- PUBLIC APIs ---
 
 esp_err_t state_estimator_init(void)
 {
+    battery_adc_init();
     ESP_LOGI(TAG, "Initializing State Estimator Module...");
 
     s_state_mutex = xSemaphoreCreateMutex();
@@ -505,9 +636,9 @@ void state_estimator_stream_telemetry(const uav_state_t *state)
 {
     if (state == NULL)
         return;
-    printf("/*%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d*/\n",
-           state->roll_deg, state->pitch_deg, state->yaw_deg,
-           state->x, state->y, state->z,
-           state->vx, state->vy, state->vz,
-           state->squal);
+    // printf("/*%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d*/\n",
+    //        state->roll_deg, state->pitch_deg, state->yaw_deg,
+    //        state->x, state->y, state->z,
+    //        state->vx, state->vy, state->vz,
+    //        state->squal);
 }

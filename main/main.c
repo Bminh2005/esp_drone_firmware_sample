@@ -99,8 +99,34 @@ static void udp_rx_task(void *pvParameters)
 
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
 
+        if (len >= 24)
+        {
+            float *fp = (float *)rx_buf;
+            s_drone_setpoint.vx_target = fp[0];
+            s_drone_setpoint.vy_target = fp[1];
+            s_drone_setpoint.yaw_rate_target = fp[2];
+            s_drone_setpoint.z_target = fp[3];
+            s_drone_setpoint.armed = (rx_buf[16] != 0);
+            uint8_t calib_req = rx_buf[17];
+            s_drone_setpoint.motor_test_thrust = fp[5]; // byte 20-23
+            s_drone_setpoint.motor_test_active = (rx_buf[24 - 1] != 0);
+            s_drone_setpoint.motor_test_mask = (uint8_t)rx_buf[18]; // bit0..3 = M1..M4 (0 = all)
+            s_drone_setpoint.last_packet_ms = now_ms;
+
+            // Tự động lưu IP máy tính đang điều khiển để gửi Telemetry
+            s_client_telemetry_addr.sin_addr = source_addr.sin_addr;
+            s_client_telemetry_addr.sin_port = htons(8889);
+            s_client_connected = true;
+
+            // Xử lý lệnh Calib Gyro khẩn (Chỉ thực hiện khi DISARM)
+            if (calib_req == 1 && !s_drone_setpoint.armed)
+            {
+                ESP_LOGW(TAG, "UDP Command: Triggering Dynamic Gyro Calibration...");
+                state_estimator_calibrate_gyro();
+            }
+        }
         // Gói 18-byte: 4 floats (16B) + armed (1B) + calib_req (1B)
-        if (len >= 18)
+        else if (len >= 18)
         {
             float *fp = (float *)rx_buf;
             s_drone_setpoint.vx_target = fp[0];       // m/s
@@ -139,7 +165,45 @@ static void udp_rx_task(void *pvParameters)
         vTaskDelay(pdMS_TO_TICKS(20)); // 50Hz
     }
 }
+static void udp_state_streamer_task(void *pvParameters)
+{
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (sock < 0)
+    {
+        vTaskDelete(NULL);
+        return;
+    }
 
+    int broadcast = 1;
+    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast));
+
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    ESP_LOGI(TAG, "UDP Binary State @ 250Hz on Port 8890");
+
+    while (1)
+    {
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(4)); // 250Hz
+
+        uav_state_t state;
+        if (!state_estimator_get_state(&state))
+            continue;
+
+        struct sockaddr_in addr;
+        if (s_client_connected)
+        {
+            addr = s_client_telemetry_addr;
+            addr.sin_port = htons(8890);
+        }
+        else
+        {
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(8890);
+            addr.sin_addr.s_addr = inet_addr("192.168.4.255");
+        }
+        sendto(sock, &state, sizeof(state), 0,
+               (struct sockaddr *)&addr, sizeof(addr));
+    }
+}
 // === CORE 0: UDP TELEMETRY TRANSMITTER (20Hz) ===
 static void udp_tx_telemetry_task(void *pvParameters)
 {
@@ -192,7 +256,9 @@ static void udp_tx_telemetry_task(void *pvParameters)
                                "%.2f,%.2f,%.1f,%.1f,"           // T2: vx, vy, tgt_pitch, tgt_roll
                                "%.1f,%.1f,%.1f,%.1f,"           // T3: roll, pitch, tgt_r_roll, tgt_r_pitch
                                "%.1f,%.1f,%.1f,%.3f,%.3f,%.3f," // T4: gx, gy, gz, u_roll, u_pitch, u_yaw
-                               "%.1f,%.1f,%.1f,%.1f*/\n",       // T5: m1, m2, m3, m4 (%)
+                               "%.1f,%.1f,%.1f,%.1f,"           // T5: m1, m2, m3, m4 (%)
+                               "%.2f,%.2f,%.2f,%.2f,"           // D: ax_world, ay_world, flow_raw_vx, flow_raw_vy
+                               "%u,%u*/\n",                     // S: dist_mm, squal
 
                                // Thái độ gốc hiện tại
                                current_state.roll_deg, current_state.pitch_deg, current_state.yaw_deg,
@@ -206,7 +272,12 @@ static void udp_tx_telemetry_task(void *pvParameters)
                                debug.gyro_x, debug.gyro_y, debug.gyro_z, debug.u_roll, debug.u_pitch, debug.u_yaw,
                                // Tầng 5 (Quy đổi ra 0% -> 100%)
                                motor_targets[0] * 100.0f, motor_targets[1] * 100.0f,
-                               motor_targets[2] * 100.0f, motor_targets[3] * 100.0f);
+                               motor_targets[2] * 100.0f, motor_targets[3] * 100.0f,
+                               // Diagnostic
+                               current_state.ax_world, current_state.ay_world,
+                               current_state.flow_raw_vx, current_state.flow_raw_vy,
+                               // Sensor
+                               current_state.dist_mm, current_state.squal);
 
             if (len > 0 && len < sizeof(tx_buf))
             {
@@ -260,7 +331,7 @@ static void udp_tx_telemetry_task(void *pvParameters)
 static void stabilizer_task(void *pvParameters)
 {
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    const TickType_t xFrequency = pdMS_TO_TICKS(2); // 2ms = 500Hz chuẩn real-time
+    const TickType_t xFrequency = pdMS_TO_TICKS(4); // 2ms = 500Hz chuẩn real-time
     flight_control_init();
     // Khởi tạo phần cứng PWM LEDC và tham số Cascaded PID
     ESP_LOGI(TAG, "Stabilizer Task active @ 500Hz on Core 1");
@@ -276,7 +347,7 @@ static void stabilizer_task(void *pvParameters)
         if (state_estimator_get_state(&s_uav_state))
         {
             // Thực thi PosHold PID (Altitude Vz + Flow 2D + Angle + Rate) & xuất LEDC PWM
-            flight_control_step(&s_uav_state, &s_drone_setpoint, 0.002f);
+            flight_control_step(&s_uav_state, &s_drone_setpoint, 0.004f);
 
             // In dữ liệu Telemetry ra UART qua hàm state_estimator_stream_telemetry() ở nhịp 20Hz
             if (++uart_decimation >= 25)
@@ -284,6 +355,46 @@ static void stabilizer_task(void *pvParameters)
                 uart_decimation = 0;
                 state_estimator_stream_telemetry(&s_uav_state);
             }
+        }
+    }
+}
+
+
+// === CORE 0: UDP PID PARAM TUNING (port 8887) ===
+// Packet: <uint8 param_id, float value> (5 bytes)
+static void udp_param_task(void *pvParameters)
+{
+    (void)pvParameters;
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (sock < 0)
+    {
+        vTaskDelete(NULL);
+        return;
+    }
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(8887),
+        .sin_addr.s_addr = htonl(INADDR_ANY)};
+    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+    {
+        close(sock);
+        vTaskDelete(NULL);
+        return;
+    }
+    uint8_t buf[32];
+    ESP_LOGI(TAG, "UDP PID param tuner on port 8887");
+    while (1)
+    {
+        int len = recvfrom(sock, buf, sizeof(buf), 0, NULL, NULL);
+        if (len >= 5)
+        {
+            uint8_t id = buf[0];
+            float value;
+            memcpy(&value, &buf[1], sizeof(float));
+            int rc = flight_control_set_param(id, value);
+            ESP_LOGI(TAG, "PARAM id=%u -> %.6f rc=%d", id, value, rc);
         }
     }
 }
@@ -313,7 +424,9 @@ void app_main(void)
 
     // 4. Các Task chạy trên CORE 0 (PRO_CPU) - Xử lý mạng UDP
     xTaskCreatePinnedToCore(udp_rx_task, "udp_rx_task", 4096, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(udp_param_task, "udp_param_task", 4096, NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(udp_tx_telemetry_task, "udp_tx_task", 4096, NULL, 4, NULL, 0);
+    // xTaskCreatePinnedToCore(udp_state_streamer_task, "udp_state_task", 4096, NULL, 4, NULL, 0);
 
     // 5. Task duy nhất trên CORE 1 (APP_CPU) - Ưu tiên tuyệt đối cho điều khiển real-time
     xTaskCreatePinnedToCore(stabilizer_task, "stabilizer_task", 4096, NULL, 7, NULL, 1);

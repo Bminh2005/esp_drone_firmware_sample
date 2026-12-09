@@ -22,7 +22,10 @@ P(1, 0) = 0.0f;
 P(1, 1) = 0.1f;
 
 // Nhiễu quá trình Q
-Q(0, 0) = 0.5f;
+Q(0, 0) = 0.2f;
+Q(0, 1) = 0.0f;
+Q(1, 0) = 0.0f;
+Q(1, 1) = 0.5f;  // cho phép vz được hiệu chỉnh nhanh từ đo đạc z (bớt trễ)
 }
 
 // Định nghĩa hệ thống vi phân: xDot = F*x + G*u

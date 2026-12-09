@@ -5,6 +5,16 @@
 #define MAHONY_KI MAHONY_DEFAULT_KI                                      // Hệ số I (Bù Gyro Drift)
 static float q0 = 1.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;                 // Quaternion trạng thái initial
 static float integralFBx = 0.0f, integralFBy = 0.0f, integralFBz = 0.0f; // Tích phân lỗi
+static float s_accel_weight = 1.0f;
+
+void mahony_set_accel_weight(float weight)
+{
+    if (weight < 0.0f)
+        weight = 0.0f;
+    if (weight > 1.0f)
+        weight = 1.0f;
+    s_accel_weight = weight;
+}
 
 void mahony_init(void)
 {
@@ -80,9 +90,16 @@ void mahony_ahrs_update_6dof(float gx, float gy, float gz,
         }
 
         // Khâu tỷ lệ (Proportional Feedback)
-        gx += MAHONY_KP * ex;
-        gy += MAHONY_KP * ey;
-        gz += MAHONY_KP * ez;
+        float kp_effective = MAHONY_KP * s_accel_weight;
+        gx += kp_effective * ex;
+        gy += kp_effective * ey;
+        gz += kp_effective * ez;
+
+        // Và integral:
+        float ki_effective = MAHONY_KI * s_accel_weight;
+        integralFBx += ki_effective * ex * dt;
+        integralFBy += ki_effective * ey * dt;
+        integralFBz += ki_effective * ez * dt;
     }
 
     // 2. Tích phân Quaternion theo tốc độ quay đã được bù lỗi

@@ -23,6 +23,10 @@ typedef struct
     float vx;         // m/s (Velocity X)
     float vy;         // m/s (Velocity Y)
     float vz;         // m/s (Velocity Z)
+    float ax_world;   // m/s² (World accel X) - diagnostic
+    float ay_world;   // m/s² (World accel Y) - diagnostic
+    float flow_raw_vx;// m/s (Raw flow velocity X, pre-EKF) - diagnostic
+    float flow_raw_vy;// m/s (Raw flow velocity Y, pre-EKF) - diagnostic
     uint16_t dist_mm; // Khoảng cách thô ToF (mm)
     uint8_t squal;    // Chất lượng ảnh Optical Flow
     bool is_initialized;
@@ -40,10 +44,15 @@ typedef struct
     float base_thrust;       // 0.0f -> 1.0f (PWM ratio)
     bool armed;              // Trạng thái cho phép chạy motor
     uint32_t last_packet_ms; // Timestamp gói tin UDP cuối cùng
+    float motor_test_thrust; // [MỚI] 0..1 - test motor không bay
+    bool motor_test_active;  // [MỚI] true = override mọi thứ
+    uint8_t motor_test_mask; // [MỚI] bit0..3 = M1..M4 (0 = tất cả)
 } drone_setpoint_t;
 
 // Public APIs
 esp_err_t state_estimator_init(void);
+void battery_adc_init(void);
+float battery_read_voltage(void);
 esp_err_t state_estimator_calibrate_gyro(void);
 bool state_estimator_get_state(uav_state_t *out_state);
 void state_estimator_stream_telemetry(const uav_state_t *state);
