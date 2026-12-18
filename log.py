@@ -15,7 +15,7 @@ import socket
 import struct
 import time
 
-DRONE_IP = "192.168.4.1"
+DRONE_IP = "192.168.0.2"
 CMD_PORT = 8888
 TELEM_PORT = 8889
 
@@ -28,7 +28,7 @@ FIELDS = [
     "gx", "gy", "gz", "u_roll", "u_pitch", "u_yaw",
     "m1", "m2", "m3", "m4",
     "ax_world", "ay_world", "flow_raw_vx", "flow_raw_vy",
-    "dist_mm", "squal",
+    "dist_mm", "squal", "vbat", "vz",
 ]
 
 
@@ -60,7 +60,7 @@ def main():
     print("=== KIỂM TRA CẢM BIẾN (xoay/tilt tay để test dấu gyro) ===")
     register()
     print("Đang nghe... (Ctrl+C để thoát)\n")
-    print("roll   pitch  yaw      gx    gy    gz    ToF(mm)  z_state  squal")
+    print("roll   pitch  yaw      gx    gy    gz    ToF(mm)  z_state  squal  vbat(V)")
 
     try:
         while True:
@@ -77,7 +77,8 @@ def main():
             d = dict(zip(FIELDS, vals))
             print(f"{d['roll']:+6.2f} {d['pitch']:+6.2f} {d['yaw']:+7.2f} "
                   f"{d['gx']:+6.0f} {d['gy']:+6.0f} {d['gz']:+6.0f} "
-                  f"{d['dist_mm']:7.0f} {d['z_state']:8.3f} {d['squal']:5.0f}")
+                  f"{d['dist_mm']:7.0f} {d['z_state']:8.3f} {d['squal']:5.0f} "
+                  f"{d.get('vbat', 0.0):7.2f}")
     except KeyboardInterrupt:
         print("\n[LOG] Đã dừng.")
     finally:

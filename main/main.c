@@ -4,6 +4,7 @@
 #include "freertos/task.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -34,31 +35,45 @@ static struct sockaddr_in s_client_telemetry_addr = {
 };
 static volatile bool s_client_connected = false;
 
-// === KHỞI TẠO WI-FI ACCESS POINT (SOFT-AP) ===
-static void wifi_init_softap(void)
+// === KHỞI TẠO WI-FI STATION (KẾT NỐI ROUTER TRUNG GIAN, IP TĨNH 192.168.0.2) ===
+// >>> SỬA 2 dòng dưới cho đúng WiFi router của bạn <<<
+#define WIFI_STA_SSID "TP-Link_318A" // Tên WiFi router trung gian
+#define WIFI_STA_PASS "18596229"     // Mật khẩu WiFi router trung gian
+// #define WIFI_STA_SSID "TP-LINK_E2EA8A" // Tên WiFi router trung gian
+// #define WIFI_STA_PASS "12345678"       // Mật khẩu WiFi router trung gian
+// #define WIFI_STA_SSID "TP-Link_C56C" // Tên WiFi router trung gian
+// #define WIFI_STA_PASS "80667018"     // Mật khẩu WiFi router trung gian
+
+static void wifi_init_sta(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_ap();
+    esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
+
+    // IP tĩnh 192.168.0.2 / 255.255.255.0 / gateway 192.168.0.1
+    ESP_ERROR_CHECK(esp_netif_dhcpc_stop(sta_netif));
+    esp_netif_ip_info_t ip_info = {
+        .ip = {.addr = ESP_IP4TOADDR(192, 168, 0, 2)},
+        .netmask = {.addr = ESP_IP4TOADDR(255, 255, 255, 0)},
+        .gw = {.addr = ESP_IP4TOADDR(192, 168, 0, 1)},
+    };
+    ESP_ERROR_CHECK(esp_netif_set_ip_info(sta_netif, &ip_info));
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
     wifi_config_t wifi_config = {
-        .ap = {
-            .ssid = "ESP32-DRONE-NET",
-            .ssid_len = strlen("ESP32-DRONE-NET"),
-            .channel = 1,
-            .password = "", // Không dùng mật khẩu để tối ưu latency
-            .max_connection = 2,
-            .authmode = WIFI_AUTH_OPEN},
+        .sta = {
+            .ssid = WIFI_STA_SSID,
+            .password = WIFI_STA_PASS,
+        },
     };
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_connect());
 
-    ESP_LOGI(TAG, "Wi-Fi AP Initialized. SSID: ESP32-DRONE-NET (IP: 192.168.4.1)");
+    ESP_LOGI(TAG, "Wi-Fi STA connecting to %s (fixed IP 192.168.0.2)", WIFI_STA_SSID);
 }
 
 // === CORE 0: UDP COMMAND RECEIVER & FAILSAFE WATCHDOG (50Hz) ===
@@ -198,7 +213,7 @@ static void udp_state_streamer_task(void *pvParameters)
         {
             addr.sin_family = AF_INET;
             addr.sin_port = htons(8890);
-            addr.sin_addr.s_addr = inet_addr("192.168.4.255");
+            addr.sin_addr.s_addr = inet_addr("192.168.0.255");
         }
         sendto(sock, &state, sizeof(state), 0,
                (struct sockaddr *)&addr, sizeof(addr));
@@ -215,7 +230,7 @@ static void udp_tx_telemetry_task(void *pvParameters)
         return;
     }
 
-    // BẮT BỘC: Bật SO_BROADCAST để sendto() tới 192.168.4.255 không bị lỗi EACCES (errno 13)
+    // BẮT BỘC: Bật SO_BROADCAST để sendto() tới 192.168.0.255 không bị lỗi EACCES (errno 13)
     int broadcast_enable = 1;
     setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast_enable, sizeof(broadcast_enable));
 
@@ -258,7 +273,7 @@ static void udp_tx_telemetry_task(void *pvParameters)
                                "%.1f,%.1f,%.1f,%.3f,%.3f,%.3f," // T4: gx, gy, gz, u_roll, u_pitch, u_yaw
                                "%.1f,%.1f,%.1f,%.1f,"           // T5: m1, m2, m3, m4 (%)
                                "%.2f,%.2f,%.2f,%.2f,"           // D: ax_world, ay_world, flow_raw_vx, flow_raw_vy
-                               "%u,%u*/\n",                     // S: dist_mm, squal
+                               "%u,%u,%.2f,%.2f*/\n",           // S: dist_mm, squal, vbat, vz
 
                                // Thái độ gốc hiện tại
                                current_state.roll_deg, current_state.pitch_deg, current_state.yaw_deg,
@@ -277,7 +292,8 @@ static void udp_tx_telemetry_task(void *pvParameters)
                                current_state.ax_world, current_state.ay_world,
                                current_state.flow_raw_vx, current_state.flow_raw_vy,
                                // Sensor
-                               current_state.dist_mm, current_state.squal);
+                               current_state.dist_mm, current_state.squal,
+                               battery_read_voltage(), current_state.vz);
 
             if (len > 0 && len < sizeof(tx_buf))
             {
@@ -290,11 +306,11 @@ static void udp_tx_telemetry_task(void *pvParameters)
                 }
                 else
                 {
-                    // Gửi Broadcast 192.168.4.255
+                    // Gửi Broadcast 192.168.0.255
                     struct sockaddr_in bcast_addr = {
                         .sin_family = AF_INET,
                         .sin_port = htons(8889),
-                        .sin_addr.s_addr = inet_addr("192.168.4.255")};
+                        .sin_addr.s_addr = inet_addr("192.168.0.255")};
                     sendto(sock, tx_buf, len, 0,
                            (struct sockaddr *)&bcast_addr,
                            sizeof(bcast_addr));
@@ -317,7 +333,7 @@ static void udp_tx_telemetry_task(void *pvParameters)
                 struct sockaddr_in state_bcast_addr = {
                     .sin_family = AF_INET,
                     .sin_port = htons(8890), // Port 8890 cho State
-                    .sin_addr.s_addr = inet_addr("192.168.4.255")};
+                    .sin_addr.s_addr = inet_addr("192.168.0.255")};
 
                 sendto(sock, &current_state, sizeof(uav_state_t), 0,
                        (struct sockaddr *)&state_bcast_addr,
@@ -358,7 +374,6 @@ static void stabilizer_task(void *pvParameters)
         }
     }
 }
-
 
 // === CORE 0: UDP PID PARAM TUNING (port 8887) ===
 // Packet: <uint8 param_id, float value> (5 bytes)
@@ -412,8 +427,8 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    // 2. Bật Wi-Fi SoftAP
-    wifi_init_softap();
+    // 2. Bật Wi-Fi Station (kết nối router, IP tĩnh 192.168.0.2)
+    wifi_init_sta();
 
     // 3. Khởi tạo Mô-đun State Estimator (MPU6500, VL53L0X, PMW3901)
     if (state_estimator_init() != ESP_OK)

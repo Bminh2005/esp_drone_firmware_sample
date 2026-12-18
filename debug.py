@@ -2,7 +2,7 @@
 """Debug từng layer - chạy để tìm chính xác lỗi ở đâu"""
 import socket, struct, time
 
-DRONE_IP = "192.168.4.1"
+DRONE_IP = "192.168.0.2"
 CMD_PORT = 8888
 STATE_PORT = 8890
 

@@ -17,14 +17,16 @@
 #define LEDC_PWM_RES LEDC_TIMER_11_BIT // 11-bit resolution (0 -> 2047)
 
 // --- GIỚI HẠN AN TOÀN PHẦN CỨNG ---
-#define MAX_MOTOR_PWM 0.85f // Kẹp trần 88% chống sụt áp LDO
+#define MAX_MOTOR_PWM 0.9f  // Kẹp trần 88% chống sụt áp LDO
 #define MIN_MOTOR_PWM 0.05f // Xung Idle nhỏ nhất (5%)
 #define MAX_PWM_SLEW_RATE 8.0f
-#define UNSTICK_ALTITUDE_M 0.10f // Ngưỡng rời sàn
-#define FAILSAFE_TIMEOUT_MS 500  // Timeout ngắt UDP (ms)
+#define UNSTICK_ALTITUDE_M 0.10f      // Ngưỡng rời sàn (boost/pos hold)
+#define GROUND_RESET_ALTITUDE_M 0.01f // Ngưỡng reset PID + vi sai hẹp: chỉ khi thật sự trên sàn
+                                      // (trước đây dùng 0.10 -> reset giữa lúc drone nhấp nhô xuống thấp)
+#define FAILSAFE_TIMEOUT_MS 500       // Timeout ngắt UDP (ms)
 
 #define MOTOR_ARM_IDLE_THRUST 0.08f
-#define HOVER_BASE_THRUST 0.54f // Hoàn về 0.50: lực hover thực ~0.50 (log 200518 chỉ lên 0.15m với base 0.44)
+#define HOVER_BASE_THRUST 0.55f // Hoàn về 0.50: lực hover thực ~0.50 (log 200518 chỉ lên 0.15m với base 0.44)
 #define TAKEOFF_PULSE_THRUST 0.55f
 
 typedef struct

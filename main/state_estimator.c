@@ -379,6 +379,28 @@ static void mpu6500_read_task(void *pvParameters)
                 ax_world = 0.0f;
             if (fabsf(ay_world) < 0.15f)
                 ay_world = 0.0f;
+            // --- ACCEL BIAS ESTIMATOR (runtime) ---
+            // Bias MPU6500/thái độ (~0.12 m/s²) bị flow EKF tích phân thành vận tốc ả
+            // -> pos_hold tưởng drone đang trôi. Khi hover gia tốc ngang trung bình ~0
+            // nên low-pass chậm của accel world bắt được bias; trừ đi và vẫn giữ accel
+            // để phản ứng nhanh (kết hợp flow để chính xác).
+            static float s_ax_bias = 0.0f, s_ay_bias = 0.0f;
+            static bool s_acc_bias_init = false;
+            float est_z_bias = altitude_filter_get_z();
+            if (est_z_bias > 0.05f)
+            {
+                if (!s_acc_bias_init)
+                {
+                    s_ax_bias = ax_world_raw;
+                    s_ay_bias = ay_world_raw;
+                    s_acc_bias_init = true;
+                }
+                float bk = dt / 5.0f; // tau 5s
+                if (bk > 1.0f) bk = 1.0f;
+                s_ax_bias += (ax_world_raw - s_ax_bias) * bk;
+                s_ay_bias += (ay_world_raw - s_ay_bias) * bk;
+            }
+
             // 2. TÍCH LŨY GIA TỐC VÀ DOWNSAMPLE EKF PREDICT XUỐNG 50Hz (5 VÒNG LẶP = 20ms)
             az_accum += az_world;
             ax_accum += ax_world;
@@ -387,8 +409,12 @@ static void mpu6500_read_task(void *pvParameters)
             if (++ekf_divider >= 5)
             {
                 float dt_ekf = dt * 5.0f; // dt 20ms
-                altitude_filter_predict(az_accum / 5.0f, dt_ekf);
-                flow_filter_predict(ax_accum / 5.0f, ay_accum / 5.0f, dt_ekf);
+                // Bỏ input accel az (bị nhiễu/bias khi nghiêng -> làm vz lệch).
+                // vz chỉ ước lượng từ ToF (mô hình vận tốc không đổi) — bớt lệch hệ thống.
+                altitude_filter_predict(0.0f, dt_ekf);
+                // Dung lai accel da tru bias (bias estimator o tren) de EKF phan ung nhanh,
+                // flow van la nguon do chinh xac (R thap khi squal cao).
+                flow_filter_predict(ax_world_raw - s_ax_bias, ay_world_raw - s_ay_bias, dt_ekf);
 
                 az_accum = 0.0f;
                 ax_accum = 0.0f;

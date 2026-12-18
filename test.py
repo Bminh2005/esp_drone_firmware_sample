@@ -16,7 +16,7 @@ import csv
 from datetime import datetime
 from pathlib import Path
 
-DRONE_IP = "192.168.4.1"
+DRONE_IP = "192.168.0.2"
 CMD_PORT = 8888
 TELEM_PORT = 8889
 STATE_PORT = 8890
@@ -67,7 +67,7 @@ FIELDS = [
     "gx", "gy", "gz", "u_roll", "u_pitch", "u_yaw",
     "m1", "m2", "m3", "m4",
     "ax_world", "ay_world", "flow_raw_vx", "flow_raw_vy",
-    "dist_mm", "squal"
+    "dist_mm", "squal", "vbat", "vz"
 ]
 
 # ========== TEST 1: STATIC GYRO ==========
@@ -108,7 +108,7 @@ def test_static(duration=10.0, motor_percent=0):
     return filename
 
 # ========== TEST 2: HOVER ==========
-def test_hover(target_z=0.5, duration=5.0):
+def test_hover(target_z=0.5, duration=10.0):
     print(f"\n=== TEST HOVER: z={target_z}m, {duration}s ===")
     filename = LOG_DIR / f"hover_z{int(target_z*100)}cm_{datetime.now():%H%M%S}.csv"
     

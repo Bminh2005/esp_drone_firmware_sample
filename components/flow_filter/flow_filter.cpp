@@ -27,7 +27,7 @@ public:
         Q(0, 0) = 0.001f; // Nhiễu vị trí nhỏ
         Q(0, 1) = 0.0f;
         Q(1, 0) = 0.0f;
-        Q(1, 1) = 0.1f; // Nhiễu gia tốc IMU tác động lên trục Vận tốc X(1,0)
+        Q(1, 1) = 0.5f; // TANG 0.3 -> 0.5: van toc bam flow nhanh hon (giam tre)
     }
     void ZeroVelocity()
     {
@@ -98,7 +98,21 @@ extern "C"
         H(0, 1) = 1.0f;
 
         // Nhiễu đo lường R động phụ thuộc vào chất lượng hình ảnh (SQUAL)
-        float r_val = 0.01f + (255.0f - (float)qual) * 0.0005f;
+        // R động theo chất lượng hình ảnh (squal):
+        //   squal >= 50: tin tưởng flow (R rất nhỏ)
+        //   squal <  50: giảm dần độ tin (R tăng)
+        float qf = (float)qual;
+        float r_val;
+        if (qf >= 50.0f)
+        {
+            r_val = 0.005f;
+        }
+        else
+        {
+            r_val = 0.005f + (50.0f - qf) * 0.004f;
+            if (r_val > 0.30f)
+                r_val = 0.30f;
+        }
         float R[1] = {r_val};
 
         // Update X Axis

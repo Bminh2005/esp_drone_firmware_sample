@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drone Trajectory Viewer — CSV</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1d212a; --line:#2a2f3a;
+    --fg:#e8eaed; --dim:#8b93a1; --accent:#4fc3f7; --good:#66bb6a; --bad:#ef5350;
+    --warn:#ffb74d; --purple:#ba68c8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:14px/1.5 system-ui,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  header{padding:16px 24px;border-bottom:1px solid var(--line);
+         display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+  h1{margin:0;font-size:17px;font-weight:650}
+  .hint{color:var(--dim);font-size:12px}
+  #drop{border:2px dashed var(--line);border-radius:14px;padding:26px;text-align:center;
+        margin:18px 24px;color:var(--dim);cursor:pointer;transition:.15s;background:var(--panel)}
+  #drop.hover{border-color:var(--accent);color:var(--accent);background:#18202b}
+  #drop b{color:var(--fg)}
+  #file{display:none}
+  .wrap{padding:0 24px 40px}
+  .controls{display:flex;gap:18px;align-items:center;flex-wrap:wrap;
+            background:var(--panel);border:1px solid var(--line);border-radius:10px;
+            padding:10px 16px;margin-bottom:16px}
+  .controls label{color:var(--dim);font-size:12px;display:flex;align-items:center;gap:6px}
+  input[type=range]{width:150px;accent-color:var(--accent)}
+  input[type=checkbox]{accent-color:var(--accent)}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px 12px}
+  .card .k{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.05em}
+  .card .v{font-size:17px;font-weight:650;margin-top:1px}
+  .card .v small{font-size:11px;font-weight:400;color:var(--dim)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+  section h2{margin:0 0 8px;font-size:11.5px;color:var(--dim);font-weight:600;
+             text-transform:uppercase;letter-spacing:.05em}
+  canvas{width:100%;height:330px;display:block;border-radius:8px;cursor:crosshair}
+  #c3d{cursor:grab}
+  .err{color:var(--bad);padding:10px 16px;font-size:13px}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:var(--dim);margin-top:6px}
+  .legend span{display:inline-flex;align-items:center;gap:5px}
+  .dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+</style>
+</head>
+<body>
+<header>
+  <h1>🚁 Drone Trajectory Viewer</h1>
+  <span class="hint">Upload CSV → nội suy quỹ đạo (Catmull-Rom)</span>
+</header>
+
+<label id="drop" for="file">Kéo thả file <b>.csv</b> vào đây, hoặc <b>bấm để chọn</b></label>
+<input type="file" id="file" accept=".csv,text/csv">
+<div id="err" class="err" style="display:none"></div>
+
+<div class="wrap">
+  <div class="controls">
+    <label>Nội suy: <b id="segv" style="color:var(--fg)">8</b> điểm/đoạn</label>
+    <input type="range" id="seg" min="1" max="24" value="8">
+    <label><input type="checkbox" id="showRaw" checked> hiện dữ liệu gốc</label>
+    <label><input type="checkbox" id="showGrid" checked> lưới</label>
+  </div>
+
+  <div class="stats" id="stats"></div>
+
+  <div class="grid">
+    <section>
+      <h2>3D trajectory — kéo để xoay</h2>
+      <canvas id="c3d"></canvas>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--accent)"></i> nội suy</span>
+        <span><i class="dot" style="background:var(--purple)"></i> mẫu gốc</span>
+        <span><i class="dot" style="background:var(--good)"></i> bắt đầu</span>
+        <span><i class="dot" style="background:var(--bad)"></i> kết thúc</span>
+      </div>
+    </section>
+    <section>
+      <h2>Top view (X-Y) — nhìn từ trên</h2>
+      <canvas id="cxy"></canvas>
+    </section>
+    <section>
+      <h2>Altitude vs time (z)</h2>
+      <canvas id="czt"></canvas>
+    </section>
+    <section>
+      <h2>Speed vs time (vx, vy)</h2>
+      <canvas id="cvt"></canvas>
+    </section>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+/* ---------- state ---------- */
+const S = {
+  rows: [],        // dữ liệu gốc đã parse
+  pts: [],         // quỹ đạo (x,y,z,t) tích phân từ vx/vy
+  smooth: [],      // nội suy
+  view: { yaw: -0.55, pitch: 0.42 }, // góc xoay 3D
+};
+
+/* ---------- helpers ---------- */
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : NaN; };
+
+function showErr(msg){
+  const e = $('err'); e.style.display = msg ? 'block' : 'none'; e.textContent = msg || '';
+}
+
+function canvasCtx(cv){
+  const dpr = window.devicePixelRatio || 1;
+  const r = cv.getBoundingClientRect();
+  cv.width = Math.max(1, Math.round(r.width * dpr));
+  cv.height = Math.max(1, Math.round(r.height * dpr));
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, r.width, r.height);
+  return { ctx, w: r.width, h: r.height };
+}
+
+function drawAxes(ctx, w, h, col){
+  ctx.strokeStyle = col; ctx.lineWidth = 1;
+  ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
+}
+
+/* ---------- parse CSV ---------- */
+function parseCSV(text){
+  const lines = text.replace(/\r/g, '').split('\n').filter(l => l.trim().length);
+  if (lines.length < 2) throw new Error('File CSV rỗng hoặc chỉ có header.');
+
+  const head = lines[0].split(',').map(s => s.trim().replace(/^"|"$/g, ''));
+  const lower = head.map(h => h.toLowerCase());
+  const COL = (name) => {
+    const i = head.indexOf(name);
+    if (i >= 0) return i;
+    return lower.indexOf(name.toLowerCase());
+  };
+
+  const idx = {};
+  ['t','z_state','z_tgt','z_tgt','vx','vy','roll','pitch','yaw','u_z','vbat','squal',
+   'm1','m2','m3','m4','gx','gy','gz'].forEach(n => idx[n] = COL(n));
+
+  // nếu không có cột t → dùng index 0
+  if (idx['t'] < 0) idx['t'] = 0;
+
+  const rows = [];
+  for (let i = 1; i < lines.length; i++){
+    const p = lines[i].split(',');
+    const g = (n) => { const j = idx[n]; return (j >= 0 && j < p.length) ? num(p[j]) : NaN; };
+    const t = g('t');
+    if (!Number.isFinite(t)) continue;
+    const z = g('z_state');
+    if (!Number.isFinite(z)) continue;
+
+    rows.push({
+      t,
+      z,
+      zt: g('z_tgt'),
+      vx: g('vx'),
+      vy: g('vy'),
+      roll: g('roll'),
+      pitch: g('pitch'),
+      yaw: g('yaw'),
+      uz: g('u_z'),
+      vbat: g('vbat'),
+      squal: g('squal'),
+    });
+  }
+  if (rows.length < 3) throw new Error('Không đủ mẫu dữ liệu (cần ≥ 3 dòng).');
+  return rows;
+}
+
+/* ---------- quỹ đạo: tích phân vx/vy ---------- */
+function buildTrajectory(rows){
+  let x = 0, y = 0;
+  const pts = [];
+  for (let i = 0; i < rows.length; i++){
+    const r = rows[i];
+    if (i > 0){
+      const prev = rows[i - 1];
+      const dt = r.t - prev.t;
+      if (dt > 0 && dt < 0.5 && Number.isFinite(r.vx) && Number.isFinite(prev.vx)){
+        x += 0.5 * (r.vx + prev.vx) * dt;
+        y += 0.5 * (r.vy + prev.vy) * dt;
+      }
+    }
+    pts.push({ x, y, z: r.z, t: r.t, vx: r.vx, vy: r.vy });
+  }
+  return pts;
+}
+
+/* ---------- nội suy Catmull-Rom ---------- */
+function catmullRom(pts, seg){
+  if (pts.length < 2) return pts.slice();
+  seg = Math.max(1, Math.round(seg));
+  const out = [];
+  const pad = [pts[0], ...pts, pts[pts.length - 1]];
+  const cr = (a, b, c, d, u) => {
+    const u2 = u * u, u3 = u2 * u;
+    return 0.5 * ((2 * b) + (-a + c) * u + (2 * a - 5 * b + 4 * c - d) * u2 + (-a + 3 * b - 3 * c + d) * u3);
+  };
+  for (let i = 1; i < pad.length - 2; i++){
+    const p0 = pad[i - 1], p1 = pad[i], p2 = pad[i + 1], p3 = pad[i + 2];
+    for (let s = 0; s < seg; s++){
+      const u = s / seg;
+      out.push({
+        x: cr(p0.x, p1.x, p2.x, p3.x, u),
+        y: cr(p0.y, p1.y, p2.y, p3.y, u),
+        z: cr(p0.z, p1.z, p2.z, p3.z, u),
+        t: p1.t + (p2.t - p1.t) * u,
+      });
+    }
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+/* ---------- tiện ích vẽ ---------- */
+function polyline(ctx, mapped, color, width){
+  if (mapped.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(mapped[0].X, mapped[0].Y);
+  for (let i = 1; i < mapped.length; i++) ctx.lineTo(mapped[i].X, mapped[i].Y);
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineJoin = 'round';
+  ctx.stroke();
+}
+
+function marker(ctx, X, Y, color, r){
+  ctx.beginPath(); ctx.arc(X, Y, r, 0, Math.PI * 2);
+  ctx.fillStyle = color; ctx.fill();
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5; ctx.stroke();
+}
+
+function grid(ctx, w, h){
+  ctx.strokeStyle = 'rgba(255,255,255,.055)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 8; i++){
+    const x = (w / 8) * i, y = (h / 8) * i;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+}
+
+/* ---------- 2D: top view & altitude ---------- */
+function drawTopView(){
+  const cv = $('cxy'); const { ctx, w, h } = canvasCtx(cv);
+  if ($('showGrid').checked) grid(ctx, w, h);
+  drawAxes(ctx, w, h, 'rgba(255,255,255,.12)');
+  const pts = S.smooth.length ? S.smooth : S.pts;
+  if (!pts.length) return;
+
+  const pad = 24;
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const rx = maxX - minX || 1, ry = maxY - minY || 1;
+  const s = Math.min((w - 2 * pad) / rx, (h - 2 * pad) / ry);
+  const ox = pad + ((w - 2 * pad) - rx * s) / 2;
+  const oy = pad + ((h - 2 * pad) - ry * s) / 2;
+  const X = (x) => ox + (x - minX) * s;
+  const Y = (y) => h - oy - (y - minY) * s; // Y hướng lên
+
+  // dữ liệu gốc chấm
+  if ($('showRaw').checked) {
+    ctx.fillStyle = 'rgba(186,104,200,.55)';
+    for (const p of S.pts) ctx.fillRect(X(p.x) - 1.2, Y(p.y) - 1.2, 2.4, 2.4);
+  }
+  // nội suy
+  polyline(ctx, pts.map(p => ({ X: X(p.x), Y: Y(p.y) })), '#4fc3f7', 2.2);
+
+  // điểm đầu/cuối
+  marker(ctx, X(pts[0].x), Y(pts[0].y), '#66bb6a', 5);
+  marker(ctx, X(pts[pts.length - 1].x), Y(pts[pts.length - 1].y), '#ef5350', 5);
+
+  // nhãn trục
+  ctx.fillStyle = 'rgba(255,255,255,.45)';
+  ctx.font = '11px system-ui';
+  ctx.fillText('X (m)', w - 46, h - 8);
+  ctx.fillText('Y (m)', 8, 14);
+  ctx.fillText(`${rx.toFixed(2)} × ${ry.toFixed(2)} m`, 10, h - 10);
+}
+
+function drawAltTime(){
+  const cv = $('czt'); const { ctx, w, h } = canvasCtx(cv);
+  if ($('showGrid').checked) grid(ctx, w, h);
+  drawAxes(ctx, w, h, 'rgba(255,255,255,.12)');
+  const pts = S.smooth.length ? S.smooth : S.pts;
+  if (!pts.length) return;
+
+  const pad = { l: 44, r: 14, t: 14, b: 26 };
+  const tMin = pts[0].t, tMax = pts[pts.length - 1].t;
+  const zMax = Math.max(...pts.map(p => p.z), 0.05);
+  const X = (t) => pad.l + ((t - tMin) / (tMax - tMin || 1)) * (w - pad.l - pad.r);
+  const Y = (z) => h - pad.b - (z / (zMax * 1.1)) * (h - pad.t - pad.b);
+
+  // đường mục tiêu
+  const zt = S.rows.find(r => Number.isFinite(r.zt));
+  if (zt){
+    ctx.setLineDash([5, 4]); ctx.strokeStyle = 'rgba(255,183,77,.7)'; ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.moveTo(X(tMin), Y(zt.zt)); ctx.lineTo(X(tMax), Y(zt.zt)); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  polyline(ctx, pts.map(p => ({ X: X(p.t), Y: Y(p.z) })), '#4fc3f7', 2.2);
+  if ($('showRaw').checked){
+    ctx.fillStyle = 'rgba(186,104,200,.6)';
+    for (const r of S.rows) ctx.fillRect(X(r.t) - 1.1, Y(r.z) - 1.1, 2.2, 2.2);
+  }
+
+  // trục
+  ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, h - pad.b); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(pad.l, h - pad.b); ctx.lineTo(w - pad.r, h - pad.b); ctx.stroke();
+
+  ctx.fillStyle = 'rgba(255,255,255,.5)'; ctx.font = '11px system-ui';
+  ctx.fillText('z (m)', 6, 16);
+  for (let i = 0; i <= 4; i++){
+    const z = (zMax * 1.1) * i / 4;
+    ctx.fillText(z.toFixed(1), 12, Y(z) + 3);
+  }
+  ctx.fillText('t (s)', w - 30, h - 8);
+  ctx.fillText(tMax.toFixed(1) + 's', w - 52, h - 8);
+}
+
+function drawSpeedTime(){
+  const cv = $('cvt'); const { ctx, w, h } = canvasCtx(cv);
+  if ($('showGrid').checked) grid(ctx, w, h);
+  drawAxes(ctx, w, h, 'rgba(255,255,255,.12)');
+  if (!S.rows.length) return;
+
+  const pad = { l: 44, r: 14, t: 14, b: 26 };
+  const tMin = S.rows[0].t, tMax = S.rows[S.rows.length - 1].t;
+  const vMax = Math.max(0.1, ...S.rows.map(r => Math.abs(r.vx || 0)), ...S.rows.map(r => Math.abs(r.vy || 0)));
+  const X = (t) => pad.l + ((t - tMin) / (tMax - tMin || 1)) * (w - pad.l - pad.r);
+  const Y = (v) => h - pad.b - ((v + vMax) / (2 * vMax * 1.1)) * (h - pad.t - pad.b);
+
+  // zero line
+  ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(pad.l, Y(0)); ctx.lineTo(w - pad.r, Y(0)); ctx.stroke();
+
+  const series = (key, col) => {
+    const mapped = S.rows.filter(r => Number.isFinite(r[key])).map(r => ({ X: X(r.t), Y: Y(r[key]) }));
+    polyline(ctx, mapped, col, 1.8);
+  };
+  series('vx', '#4fc3f7');
+  series('vy', '#ffb74d');
+
+  ctx.fillStyle = 'rgba(255,255,255,.5)'; ctx.font = '11px system-ui';
+  ctx.fillText('m/s', 6, 16);
+  ctx.fillText('t (s)', w - 30, h - 8);
+  // legend inline
+  ctx.fillStyle = '#4fc3f7'; ctx.fillText('vx', pad.l + 8, 16);
+  ctx.fillStyle = '#ffb74d'; ctx.fillText('vy', pad.l + 32, 16);
+}
+
+/* ---------- 3D ---------- */
+function draw3D(){
+  const cv = $('c3d'); const { ctx, w, h } = canvasCtx(cv);
+  if ($('showGrid').checked) grid(ctx, w, h);
+  drawAxes(ctx, w, h, 'rgba(255,255,255,.12)');
+  const pts = S.smooth.length ? S.smooth : S.pts;
+  if (!pts.length) return;
+
+  const cy = Math.cos(S.view.yaw), sy = Math.sin(S.view.yaw);
+  const cp = Math.cos(S.view.pitch), sp = Math.sin(S.view.pitch);
+  const proj = (p) => {
+    const x1 = p.x * cy - p.y * sy;
+    const y1 = p.x * sy + p.y * cy;
+    return { x1, y1: y1 * cp - p.z * sp, z2: p.z };
+  };
+
+  // chiếu toàn bộ để biết bounds
+  const projAll = pts.map(proj);
+  const xs = projAll.map(q => q.x1), ys = projAll.map(q => q.y1);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const pad = 30;
+  const s = Math.min((w - 2 * pad) / (maxX - minX || 1), (h - 2 * pad) / (maxY - minY || 1));
+  const X = (q) => pad + (q.x1 - minX) * s + ((w - 2 * pad) - (maxX - minX) * s) / 2;
+  const Y = (q) => h - pad - (q.y1 - minY) * s - ((h - 2 * pad) - (maxY - minY) * s) / 2;
+
+  // trục toạ độ
+  const pad3 = 0.03;
+  const ox = { x: 0, y: 0, z: 0 };
+  const ax = { x: proj({ x: 1, y: 0, z: 0 }), y: proj({ x: 0, y: 1, z: 0 }), z: proj({ x: 0, y: 0, z: 1 }) };
+  const oP = X(proj(ox)) + 8, oY = Y(proj(ox)) - 8;
+  const arrow = (q, col, label) => {
+    const tx = X(q) + 8, ty = Y(q) - 8;
+    ctx.strokeStyle = col; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(oP, oY); ctx.lineTo(tx, ty); ctx.stroke();
+    ctx.fillStyle = col; ctx.font = 'bold 11px system-ui';
+    ctx.fillText(label, tx + 3, ty + 3);
+  };
+  arrow(ax.x, '#ef5350', 'X');
+  arrow(ax.y, '#66bb6a', 'Y');
+  arrow(ax.z, '#4fc3f7', 'Z');
+
+  // đường quỹ đạo
+  polyline(ctx, projAll.map(q => ({ X: X(q), Y: Y(q) })), '#4fc3f7', 2.2);
+
+  if ($('showRaw').checked){
+    ctx.fillStyle = 'rgba(186,104,200,.6)';
+    for (const p of S.pts){
+      const q = proj(p), px = X(q), py = Y(q);
+      ctx.fillRect(px - 1.1, py - 1.1, 2.2, 2.2);
+    }
+  }
+
+  // điểm đầu/cuối
+  marker(ctx, X(projAll[0]), Y(projAll[0]), '#66bb6a', 5);
+  marker(ctx, X(projAll[projAll.length - 1]), Y(projAll[projAll.length - 1]), '#ef5350', 5);
+
+  ctx.fillStyle = 'rgba(255,255,255,.35)'; ctx.font = '10px system-ui';
+  ctx.fillText(`yaw ${(S.view.yaw * 180 / Math.PI).toFixed(0)}°  pitch ${(S.view.pitch * 180 / Math.PI).toFixed(0)}°`, 10, h - 10);
+}
+
+/* ---------- stats ---------- */
+function renderStats(){
+  const el = $('stats');
+  if (!S.pts.length){ el.innerHTML = ''; return; }
+  const pts = S.pts;
+  const zs = pts.map(p => p.z);
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
+  const dur = t1 - t0;
+  const zMax = Math.max(...zs), zMin = Math.min(...zs);
+  const zMean = zs.reduce((a, b) => a + b, 0) / zs.length;
+  const zStd = Math.sqrt(zs.reduce((a, b) => a + (b - zMean) ** 2, 0) / zs.length);
+
+  let dist = 0;
+  for (let i = 1; i < pts.length; i++){
+    const dx = pts[i].x - pts[i - 1].x, dy = pts[i].y - pts[i - 1].y;
+    dist += Math.hypot(dx, dy);
+  }
+  const last = pts[pts.length - 1];
+  const drift = Math.hypot(last.x, last.y);
+  const vmax = Math.max(...S.rows.map(r => Math.hypot(r.vx || 0, r.vy || 0)));
+
+  const vb = S.rows.map(r => r.vbat).filter(Number.isFinite);
+  const vbat = vb.length ? Math.min(...vb) + '..' + Math.max(...vb) + 'V' : '—';
+
+  const cards = [
+    ['Thời gian', dur.toFixed(1) + ' <small>s</small>'],
+    ['Số mẫu', String(S.rows.length)],
+    ['z max', zMax.toFixed(2) + ' <small>m</small>'],
+    ['z mean ± std', zMean.toFixed(2) + ' ± ' + zStd.toFixed(2)],
+    ['z min', zMin.toFixed(2) + ' <small>m</small>'],
+    ['quãng ngang', dist.toFixed(2) + ' <small>m</small>'],
+    ['trôi cuối', drift.toFixed(2) + ' <small>m</small>'],
+    ['v ngang max', vmax.toFixed(2) + ' <small>m/s</small>'],
+    ['vbat', vbat],
+  ];
+  el.innerHTML = cards.map(([k, v]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+}
+
+/* ---------- redraw tất cả ---------- */
+function redrawAll(){
+  const seg = parseInt($('seg').value, 10) || 8;
+  $('segv').textContent = seg;
+  S.smooth = S.pts.length > 1 ? catmullRom(S.pts, seg) : [];
+  renderStats();
+  draw3D();
+  drawTopView();
+  drawAltTime();
+  drawSpeedTime();
+}
+
+/* ---------- file loading ---------- */
+function loadText(text, name){
+  try {
+    showErr('');
+    const rows = parseCSV(text);
+    const pts = buildTrajectory(rows);
+    S.rows = rows; S.pts = pts;
+    redrawAll();
+    document.title = 'Trajectory — ' + name;
+  } catch (e){
+    showErr('Lỗi đọc CSV: ' + e.message);
+    console.error(e);
+  }
+}
+
+function handleFile(file){
+  if (!file) return;
+  const rd = new FileReader();
+  rd.onload = () => loadText(String(rd.result), file.name);
+  rd.onerror = () => showErr('Không đọc được file: ' + file.name);
+  rd.readAsText(file);
+}
+
+$('file').addEventListener('change', (e) => handleFile(e.target.files[0]));
+
+const drop = $('drop');
+['dragover', 'dragenter'].forEach(ev => drop.addEventListener(ev, (e) => {
+  e.preventDefault(); drop.classList.add('hover');
+}));
+['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, (e) => {
+  e.preventDefault(); drop.classList.remove('hover');
+}));
+drop.addEventListener('drop', (e) => {
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) handleFile(f);
+});
+
+/* ---------- controls ---------- */
+$('seg').addEventListener('input', redrawAll);
+$('showRaw').addEventListener('change', redrawAll);
+$('showGrid').addEventListener('change', redrawAll);
+window.addEventListener('resize', () => { if (S.pts.length) redrawAll(); });
+
+/* ---------- 3D rotate ---------- */
+(function(){
+  const cv = $('c3d');
+  let drag = null;
+  cv.addEventListener('mousedown', (e) => { drag = { x: e.clientX, y: e.clientY }; cv.style.cursor = 'grabbing'; });
+  window.addEventListener('mouseup', () => { drag = null; cv.style.cursor = 'grab'; });
+  window.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    drag = { x: e.clientX, y: e.clientY };
+    S.view.yaw += dx * 0.01;
+    S.view.pitch = clamp(S.view.pitch + dy * 0.008, -1.4, 1.4);
+    if (S.pts.length) draw3D();
+  });
+})();
+
+/* ---------- init empty ---------- */
+document.addEventListener('DOMContentLoaded', () => {
+  showErr('');
+  renderStats();
+});
+</script>
+</body>
+</html>

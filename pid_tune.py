@@ -23,25 +23,25 @@ import socket
 import struct
 import sys
 
-DRONE_IP = "192.168.4.1"
+DRONE_IP = "192.168.0.2"
 PARAM_PORT = 8887
 
 # id -> (tên, giá trị mặc định hiện tại trong firmware)
 PARAMS = {
     0: ("rate_roll_kp", 0.0008),
-    1: ("rate_roll_ki", 0.001),
-    2: ("rate_roll_kd", 0.0001),
+    1: ("rate_roll_ki", 0.003),
+    2: ("rate_roll_kd", 0.0003),
     3: ("rate_roll_i_max", 0.08),
     4: ("rate_roll_out_max", 0.20),
     5: ("rate_pitch_kp", 0.0008),
-    6: ("rate_pitch_ki", 0.001),
-    7: ("rate_pitch_kd", 0.0001),
+    6: ("rate_pitch_ki", 0.003),
+    7: ("rate_pitch_kd", 0.0003),
     8: ("rate_pitch_i_max", 0.08),
     9: ("rate_pitch_out_max", 0.20),
-    10: ("rate_yaw_kp", 0.004),
-    11: ("rate_yaw_ki", 0.0002),
-    12: ("rate_yaw_i_max", 0.08),
-    13: ("rate_yaw_out_max", 0.20),
+    10: ("rate_yaw_kp", 0.010),
+    11: ("rate_yaw_ki", 0.001),
+    12: ("rate_yaw_i_max", 0.15),
+    13: ("rate_yaw_out_max", 0.40),
     14: ("angle_roll_kp", 1.5),
     15: ("angle_roll_out_max", 80.0),
     16: ("angle_pitch_kp", 1.5),
@@ -52,12 +52,14 @@ PARAMS = {
     21: ("pos_y_ki", 0.15),
     22: ("vel_x_kp", 5.0),
     23: ("vel_y_kp", 5.0),
-    24: ("alt_pos_kp", 1.0),
+    24: ("alt_pos_kp", 0.3),
     25: ("alt_pos_out_max", 0.15),
-    26: ("alt_vel_kp", 0.40),
-    27: ("alt_vel_ki", 0.03),
-    28: ("roll_trim", -0.10),
-    29: ("pitch_trim", 0.0),
+    26: ("alt_vel_kp", 0.60),
+    27: ("alt_vel_ki", 0.02),
+    28: ("roll_trim", -0.08),
+    29: ("pitch_trim", 0.05),
+    30: ("alt_vel_kd", 0.05),
+    31: ("yaw_trim", 0.0),
     # --- Relay Auto-Tune (gửi lệnh khởi động) ---
     100: ("autotune_roll", 0.12),
     101: ("autotune_pitch", 0.12),

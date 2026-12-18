@@ -16,6 +16,10 @@
 # Log files
 *.log
 
+# Biểu đồ sinh ra bởi plot_log.py + cache matplotlib
+plots/
+.mplcache/
+
 # Build artifacts and directories
 **/build/
 build/

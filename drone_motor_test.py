@@ -25,7 +25,7 @@ import struct
 import sys
 import time
 
-DRONE_IP = "192.168.4.1"
+DRONE_IP = "192.168.0.2"
 CMD_PORT = 8888
 
 MOTOR_INFO = {

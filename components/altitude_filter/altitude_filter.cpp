@@ -25,7 +25,7 @@ P(1, 1) = 0.1f;
 Q(0, 0) = 0.2f;
 Q(0, 1) = 0.0f;
 Q(1, 0) = 0.0f;
-Q(1, 1) = 0.5f;  // cho phép vz được hiệu chỉnh nhanh từ đo đạc z (bớt trễ)
+Q(1, 1) = 5.0f;  // TANG tu 0.5 -> 3.0: vz bam nhanh hon, giam tre ~0.2s gay vot/tut do cao
 }
 
 // Định nghĩa hệ thống vi phân: xDot = F*x + G*u

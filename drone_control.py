@@ -5,7 +5,7 @@ import threading
 import sys
 
 # === CẤU HÌNH UDP ===
-ESP32_IP = "192.168.4.1"
+ESP32_IP = "192.168.0.2"
 UDP_PORT = 8888
 
 # === BIẾN TRẠNG THÁI TOÀN CỤC ===
