@@ -26,7 +26,7 @@
 #define FAILSAFE_TIMEOUT_MS 500       // Timeout ngắt UDP (ms)
 
 #define MOTOR_ARM_IDLE_THRUST 0.08f
-#define HOVER_BASE_THRUST 0.55f // Hoàn về 0.50: lực hover thực ~0.50 (log 200518 chỉ lên 0.15m với base 0.44)
+#define HOVER_BASE_THRUST 0.51f // Hoàn về 0.50: lực hover thực ~0.50 (log 200518 chỉ lên 0.15m với base 0.44)
 #define TAKEOFF_PULSE_THRUST 0.55f
 
 typedef struct

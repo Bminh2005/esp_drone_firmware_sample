@@ -3,9 +3,10 @@ import struct
 import time
 import threading
 import sys
+import os
 
 # === CẤU HÌNH UDP ===
-ESP32_IP = "192.168.0.2"
+ESP32_IP = os.environ.get("DRONE_IP", "192.168.0.2")
 UDP_PORT = 8888
 
 # === BIẾN TRẠNG THÁI TOÀN CỤC ===
@@ -15,6 +16,7 @@ g_yaw_rate = 0.0     # Tốc độ xoay (deg/s)
 g_z_target = 0.0     # Độ cao mục tiêu (m)
 g_armed = False      # Trạng thái mở/khóa động cơ
 g_calib_req = 0      # Cờ yêu cầu Calib Gyro (1 = Có, 0 = Không)
+g_reset_req = 0      # Cờ yêu cầu RESET ESP32 (1 = Có, 0 = Không)
 g_running = True     # Cờ duy trì chương trình
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -24,9 +26,11 @@ def udp_sender_thread():
     Thread chạy ngầm ở nhịp 50Hz (20ms/gói) gửi liên tục gói tin 18-byte
     giúp ESP32 không bị ngắt Failsafe Watchdog (500ms).
     """
-    global g_running, g_calib_req
+    global g_running, g_calib_req, g_reset_req
     while g_running:
         # Gói tin 18-byte: 4 floats + 2 uint8
+        # byte 17 = lệnh: 0 = không, 1 = calib gyro, 2 = reset ESP32
+        cmd_byte = 2 if g_reset_req else (1 if g_calib_req else 0)
         payload = struct.pack(
             '<ffffBB',
             float(g_vx),
@@ -34,16 +38,18 @@ def udp_sender_thread():
             float(g_yaw_rate),
             float(g_z_target),
             1 if g_armed else 0,
-            int(g_calib_req)
+            int(cmd_byte)
         )
         try:
             sock.sendto(payload, (ESP32_IP, UDP_PORT))
         except Exception as e:
             print(f"\n[LỖI GỬI UDP]: {e}")
 
-        # Tự động hạ cờ Calib ngay sau khi đã gửi đi 1 lần
+        # Tự động hạ cờ lệnh ngay sau khi đã gửi đi 1 lần
         if g_calib_req == 1:
             g_calib_req = 0
+        if g_reset_req:
+            g_reset_req = 0
 
         time.sleep(0.02)  # 50Hz
 
@@ -57,6 +63,23 @@ def cmd_calib():
     g_calib_req = 1
     time.sleep(1.5)
     print("[CALIB] Hoàn tất quá trình Calib Gyro!")
+
+def cmd_reset():
+    """Gửi lệnh RESET tới ESP32 (ESP32 nháy LED xanh 2 phát rồi reboot)."""
+    global g_armed, g_z_target, g_vx, g_vy, g_yaw_rate, g_reset_req
+    # Dừng trạng thái điều khiển phía PC
+    g_armed = False
+    g_z_target = 0.0
+    g_vx = 0.0
+    g_vy = 0.0
+    g_yaw_rate = 0.0
+
+    print("[RESET] Gửi lệnh RESET tới ESP32... (đèn xanh nháy 2 phát rồi reboot)")
+    g_reset_req = 1
+    time.sleep(0.3)
+    print("[RESET] ESP32 đang khởi động lại, đợi 3 giây...")
+    time.sleep(3.0)
+    print("[RESET] Xong. Drone đã DISARMED sau khi reboot.")
 
 def cmd_arm():
     global g_armed, g_z_target, g_vx, g_vy, g_yaw_rate
@@ -131,6 +154,7 @@ def print_help():
         BẢNG LỆNH ĐIỀU KHIỂN DRONE (CLI)
 ==================================================
   calib          : Thực hiện Calib Gyro động (Khi Disarm)
+  reset          : Reset ESP32 (đèn xanh nháy 2 phát rồi reboot)
   arm            : Kích hoạt động cơ (Chạy mức Idle)
   disarm         : Khóa động cơ khẩn cấp (Ngắt ga ngay)
   takeoff [alt]  : Tự động cất cánh (Ví dụ: 'takeoff 0.5')
@@ -167,6 +191,9 @@ def main():
 
             if cmd == "calib":
                 cmd_calib()
+
+            elif cmd == "reset":
+                cmd_reset()
 
             elif cmd == "arm":
                 cmd_arm()

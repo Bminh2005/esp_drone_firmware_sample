@@ -1,4 +1,5 @@
 #include "flight_control.h"
+#include "state_estimator.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "relay_autotune.h"
@@ -30,9 +31,9 @@ static relay_autotune_t s_autotune;
 static bool s_autotune_apply_pending = false;
 
 // Trim cố định bù mô-men lệch cơ khí (âm roll = đẩy bên phải lên, chống nghiêng phải)
-static float s_roll_trim = -0.05f;
+static float s_roll_trim = -0.01f;
 
-static float s_pitch_trim = -0.02f;
+static float s_pitch_trim = -0.03f;
 static float s_yaw_trim = 0.0f;
 
 // Vị trí tham chiếu cho pos hold (chốt lúc cất cánh)
@@ -71,7 +72,7 @@ static inline float pid_compute(pid_t *pid, float setpoint, float input, float d
 
     // LPF alpha=0.05 @ 250Hz (loop thực tế 250Hz, dt=0.004) → fc ≈ 2Hz
     // Lọc mạnh noise gyro do rung motor (trước đây alpha=0.15 @ "500Hz" cho fc≈6.5Hz → lọt noise)
-    pid->d_lpf += 0.08f * (d_raw - pid->d_lpf);
+    pid->d_lpf += 0.15f * (d_raw - pid->d_lpf);
 
     // Clamp D-term chặt hơn: ±0.10 -> ±0.03 (chặn D-term khuếch đại noise chiếm ưu thế)
     if (pid->d_lpf > 0.06f)
@@ -126,25 +127,25 @@ void flight_control_init(void)
     // ============ TẦNG 4: RATE PID (VÒNG TRONG CÙNG) ============
     // Giá trị đã bay được 0.26m (log 180622): kp thấp tránh lật, I bù mô-men lệch.
     // Tăng ki 0.001 -> 0.003: bù mô-men lệch nhanh hơn (log 070719 nghiêng +13° do I quá chậm).
-    pid_rate_roll = (pid_t){.kp = 0.0004f, .ki = 0.003f, .kd = 0.00006f, .i_max = 0.08f, .out_max = 0.20f};
-    pid_rate_pitch = (pid_t){.kp = 0.0004f, .ki = 0.003f, .kd = 0.00006f, .i_max = 0.08f, .out_max = 0.20f};
-    pid_rate_yaw = (pid_t){.kp = 0.010f, .ki = 0.004f, .kd = 0.000000f, .i_max = 0.05f, .out_max = 0.40f};
+    pid_rate_roll = (pid_t){.kp = 0.00035f, .ki = 0.003f, .kd = 0.00006f, .i_max = 0.08f, .out_max = 0.20f};
+    pid_rate_pitch = (pid_t){.kp = 0.00035f, .ki = 0.003f, .kd = 0.00006f, .i_max = 0.08f, .out_max = 0.20f};
+    pid_rate_yaw = (pid_t){.kp = 0.020f, .ki = 0.010f, .kd = 0.000000f, .i_max = 0.12f, .out_max = 0.40f};
 
     // Khởi tạo bộ tự hiệu chỉnh mờ cho rate roll/pitch (bám quanh hệ số nền trên)
 
     // ============ TẦNG 3: ANGLE PID (GÓC NGHIÊNG → RATE MỤC TIÊU) ============
-    pid_angle_roll = (pid_t){.kp = 2.5f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 80.0f};
-    pid_angle_pitch = (pid_t){.kp = 2.5f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 80.0f};
+    pid_angle_roll = (pid_t){.kp = 3.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 80.0f};
+    pid_angle_pitch = (pid_t){.kp = 3.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 80.0f};
     // ============ TẦNG 2: VELOCITY PID (POS HOLD OPTICAL FLOW) ============
-    pid_vel_x = (pid_t){.kp = 5.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 8.0f};
-    pid_vel_y = (pid_t){.kp = 5.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 8.0f};
+    pid_vel_x = (pid_t){.kp = 16.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 12.0f};
+    pid_vel_y = (pid_t){.kp = 16.0f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 12.0f};
     // ============ TẦNG 1.5: POSITION PID (KÉO VỀ ĐIỂM XUẤT PHÁT) ============
-    pid_pos_x = (pid_t){.kp = 1.0f, .ki = 0.05f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.5f};
-    pid_pos_y = (pid_t){.kp = 1.0f, .ki = 0.05f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.5f};
+    pid_pos_x = (pid_t){.kp = 1.4f, .ki = 0.02f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.7f};
+    pid_pos_y = (pid_t){.kp = 1.4f, .ki = 0.02f, .kd = 0.0f, .i_max = 0.5f, .out_max = 0.7f};
     // ============ TẦNG ALT ============
     // pid_alt_pos = (pid_t){.kp = 0.20f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 0.15f};
-    pid_alt_pos = (pid_t){.kp = 0.28f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 0.15f};
-    pid_alt_vel = (pid_t){.kp = 0.25f, .ki = 0.015f, .kd = 0.16f, .i_max = 0.15f, .out_max = 0.15f};
+    pid_alt_pos = (pid_t){.kp = 0.25f, .ki = 0.0f, .kd = 0.0f, .i_max = 0.0f, .out_max = 0.12f};
+    pid_alt_vel = (pid_t){.kp = 0.18f, .ki = 0.03f, .kd = 0.06f, .i_max = 0.15f, .out_max = 0.15f};
     ESP_LOGI(TAG, "LEDC Motors & LPF Filtered PID Controller Initialized");
     flight_control_disarm_motors();
 }
@@ -288,7 +289,12 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
     }
     else
     {
-        s_ramped_z_target = 0.0f;
+        // z_target = 0 (lệnh hạ cánh): hạ từ từ 0.40 m/s thay vì đặt ngay 0
+        // → trước đây giảm đột ngột → target_thrust=0.06 → drone rơi bụp xuống đất
+        if (s_ramped_z_target > 0.40f * dt)
+            s_ramped_z_target -= 0.40f * dt;
+        else
+            s_ramped_z_target = 0.0f;
     }
 
     float target_thrust = 0.0f;
@@ -468,7 +474,14 @@ void flight_control_step(const uav_state_t *state, const drone_setpoint_t *setpo
             diff_limit = 0.20f;
         u_roll = clampf(u_roll, -diff_limit, diff_limit);
         u_pitch = clampf(u_pitch, -diff_limit, diff_limit);
-        u_yaw = clampf(u_yaw, -0.35f, 0.35f);
+        // Khi còn trên sàn: kẹp yaw nhỏ để ưu tiên nhấc lên.
+        // Trước đây yaw bù mạnh làm M3 chạm 90% + desat kéo avg 53% -> không nhấc nổi (log 173641).
+        // Ngưỡng 0.08m (không phải 0.03m): z đo được trên sàn là 0.03–0.04m nên
+        // điều kiện z<0.03 không bao giờ bật -> yaw vẫn kẹp ±0.35, motor vẫn lệch (log 175023).
+        if (state->z < 0.08f)
+            u_yaw = clampf(u_yaw, -0.12f, 0.12f);
+        else
+            u_yaw = clampf(u_yaw, -0.35f, 0.35f);
     }
 
     // === BÙ MÔ-MEN LỆCH CƠ KHÍ (roll/pitch trim) ===
@@ -684,6 +697,55 @@ int flight_control_set_param(uint8_t id, float v)
         s_autotune_apply_pending = false;
         break;
 #endif
+    case 40:
+    {
+        float f, q;
+        int e;
+        state_estimator_get_notch(&f, &q, &e);
+        state_estimator_set_notch(v, q, e);
+        break;
+    }
+    case 41:
+    {
+        float f, q;
+        int e;
+        state_estimator_get_notch(&f, &q, &e);
+        state_estimator_set_notch(f, v, e);
+        break;
+    }
+    case 42:
+    {
+        float f, q;
+        int e;
+        state_estimator_get_notch(&f, &q, &e);
+        state_estimator_set_notch(f, q, (int)v);
+        break;
+    }
+    // ----- ACCEL WORLD BIAS (online) -----
+    case 32:
+    {
+        float ax, ay;
+        int am;
+        state_estimator_get_accel_bias(&ax, &ay, &am);
+        state_estimator_set_accel_bias(v, ay, 0);
+        break;
+    }
+    case 33:
+    {
+        float ax, ay;
+        int am;
+        state_estimator_get_accel_bias(&ax, &ay, &am);
+        state_estimator_set_accel_bias(ax, v, 0);
+        break;
+    }
+    case 34:
+    {
+        float ax, ay;
+        int am;
+        state_estimator_get_accel_bias(&ax, &ay, &am);
+        state_estimator_set_accel_bias(ax, ay, (int)v);
+        break;
+    }
     default:
         return -1;
     }
@@ -758,6 +820,48 @@ float flight_control_get_param(uint8_t id)
         return pid_alt_vel.kd;
     case 31:
         return s_yaw_trim;
+    case 40:
+    {
+        float f, q;
+        int e;
+        state_estimator_get_notch(&f, &q, &e);
+        return f;
+    }
+    case 41:
+    {
+        float f, q;
+        int e;
+        state_estimator_get_notch(&f, &q, &e);
+        return q;
+    }
+    case 42:
+    {
+        float f, q;
+        int e;
+        state_estimator_get_notch(&f, &q, &e);
+        return (float)e;
+    }
+    case 32:
+    {
+        float ax, ay;
+        int am;
+        state_estimator_get_accel_bias(&ax, &ay, &am);
+        return ax;
+    }
+    case 33:
+    {
+        float ax, ay;
+        int am;
+        state_estimator_get_accel_bias(&ax, &ay, &am);
+        return ay;
+    }
+    case 34:
+    {
+        float ax, ay;
+        int am;
+        state_estimator_get_accel_bias(&ax, &ay, &am);
+        return (float)am;
+    }
     default:
         return 0.0f;
     }

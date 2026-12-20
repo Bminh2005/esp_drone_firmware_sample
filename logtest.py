@@ -1,5 +1,8 @@
 # debug_telem.py
 import socket, time
+import os
+
+DRONE_IP = os.environ.get("DRONE_IP", "192.168.0.2")
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("0.0.0.0", 8889))
@@ -10,7 +13,7 @@ import struct
 tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 pkt = struct.pack('<4fBB', 0, 0, 0, 0, 1, 0)  # armed=True, z=0
 for _ in range(30):
-    tx.sendto(pkt, ("192.168.0.2", 8888))
+    tx.sendto(pkt, (DRONE_IP, 8888))
     time.sleep(0.02)
 
 print("Đã gửi lệnh ARM. Đang chờ telemetry trong 3s...")
@@ -29,7 +32,7 @@ while time.time() - t0 < 3:
 # Disarm
 pkt = struct.pack('<4fBB', 0, 0, 0, 0, 0, 0)
 for _ in range(20):
-    tx.sendto(pkt, ("192.168.0.2", 8888))
+    tx.sendto(pkt, (DRONE_IP, 8888))
     time.sleep(0.02)
 
 print(f"\nNhận được {count} packet trong 3s")

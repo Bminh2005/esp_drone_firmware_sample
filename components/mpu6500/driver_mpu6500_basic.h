@@ -55,8 +55,12 @@ extern "C"
  * @brief mpu6500 basic example default definition
  */
 #define MPU6500_BASIC_DEFAULT_CLOCK_SOURCE MPU6500_CLOCK_SOURCE_PLL                                 /**< pll */
-#define MPU6500_BASIC_DEFAULT_RATE 50                                                               /**< 50Hz */
-#define MPU6500_BASIC_DEFAULT_LOW_PASS_FILTER MPU6500_LOW_PASS_FILTER_3                             /**< low pass filter 3 */
+#define MPU6500_BASIC_DEFAULT_RATE 1000                                                             /**< 1000Hz (ODR) */
+#if IMU_MEASURE_MODE
+#define MPU6500_BASIC_DEFAULT_LOW_PASS_FILTER MPU6500_LOW_PASS_FILTER_1                             /**< 184Hz (measure) */
+#else
+#define MPU6500_BASIC_DEFAULT_LOW_PASS_FILTER MPU6500_LOW_PASS_FILTER_3                             /**< 41Hz (normal) */
+#endif
 #define MPU6500_BASIC_DEFAULT_CYCLE_WAKE_UP MPU6500_BOOL_FALSE                                      /**< disable cycle wake up */
 #define MPU6500_BASIC_DEFAULT_INTERRUPT_PIN_LEVEL MPU6500_PIN_LEVEL_LOW                             /**< low level */
 #define MPU6500_BASIC_DEFAULT_INTERRUPT_PIN_TYPE MPU6500_PIN_TYPE_PUSH_PULL                         /**< push pull */

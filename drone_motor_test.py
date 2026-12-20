@@ -24,8 +24,9 @@ import socket
 import struct
 import sys
 import time
+import os
 
-DRONE_IP = "192.168.0.2"
+DRONE_IP = os.environ.get("DRONE_IP", "192.168.0.2")
 CMD_PORT = 8888
 
 MOTOR_INFO = {

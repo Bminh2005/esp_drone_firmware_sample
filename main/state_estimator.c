@@ -28,6 +28,130 @@ static const char *TAG = "STATE_ESTIMATOR";
 #define GRAVITY_MSS 9.80665f
 #define GYRO_DEADBAND_RAD (0.12f * DEG_TO_RAD)
 
+// ============================================================
+// NOTCH FILTER GYRO — lọc nhiễu động cơ / cánh quạt (gx, gy, gz)
+// ============================================================
+// Nhiễu rung cánh quạt tập trung ở:
+//   f_rot  = RPM/60                 (mất cân bằng)
+//   f_bpf  = 2 * f_rot (cánh 2 lá)  (blade-pass)
+// Tần số tỉ lệ với throttle → biquad notch "động", cập nhật theo motor PWM.
+#define GYRO_NOTCH_ENABLE 1
+// FFT 500Hz đo được: rung yaw ~21Hz (gz), rung pitch/roll ~210Hz (gx/gy, > Nyquist 125Hz khi bay 250Hz)
+#define GYRO_NOTCH_STATIC_HZ 21.0f // notch tĩnh cho gz
+#define GYRO_NOTCH_Q 6.0f
+#define GYRO_NOTCH_FROT_MAX_HZ 250.0f // giữ cho tương thích API cũ
+
+typedef struct
+{
+    float b0, b1, b2, a1, a2;
+    float x1, x2, y1, y2;
+    float f0;
+} gyro_notch_t;
+
+static gyro_notch_t s_notch[3];
+static float s_notch_frot_max = GYRO_NOTCH_FROT_MAX_HZ;
+static float s_notch_q = GYRO_NOTCH_Q;
+static bool s_notch_enabled = GYRO_NOTCH_ENABLE;
+
+static void gyro_notch_design(gyro_notch_t *n, float f0, float fs, float q)
+{
+    const float w0 = 2.0f * 3.1415926535f * f0 / fs;
+    const float cw = cosf(w0);
+    const float alpha = sinf(w0) / (2.0f * q);
+    const float a0 = 1.0f + alpha;
+    n->b0 = 1.0f / a0;
+    n->b1 = -2.0f * cw / a0;
+    n->b2 = 1.0f / a0;
+    n->a1 = -2.0f * cw / a0;
+    n->a2 = (1.0f - alpha) / a0;
+    n->f0 = f0;
+}
+
+static float gyro_notch_apply(gyro_notch_t *n, float x)
+{
+    if (n->f0 <= 0.0f)
+        return x;
+    const float y = n->b0 * x + n->b1 * n->x1 + n->b2 * n->x2 - n->a1 * n->y1 - n->a2 * n->y2;
+    n->x2 = n->x1;
+    n->x1 = x;
+    n->y2 = n->y1;
+    n->y1 = y;
+    return y;
+}
+
+static void gyro_notch_update(float throttle, float fs)
+{
+    (void)throttle;
+    if (!s_notch_enabled)
+        return;
+    // Notch TĨNH 21Hz cho gz (s_notch[2]) — mode rung yaw, không phụ thuộc throttle.
+    // gx/gy: rung 210Hz đã được DLPF 41Hz khử khi bay 250Hz → không notch.
+    if (s_notch[2].f0 <= 0.0f ||
+        fabsf(GYRO_NOTCH_STATIC_HZ - s_notch[2].f0) > 0.05f)
+        gyro_notch_design(&s_notch[2], GYRO_NOTCH_STATIC_HZ, fs, s_notch_q);
+    s_notch[0].f0 = 0.0f;
+    s_notch[1].f0 = 0.0f;
+}
+
+// --- BIAS ACCEL WORLD (online tunable qua pid_tune) ---
+static float s_acc_bias_x = 0.0068f;
+static float s_acc_bias_y = -0.0152f;
+static bool s_acc_bias_auto = false; // true = low-pass tự động, false = giữ manual
+static bool s_acc_bias_init = true;
+static flow_debug_t s_flow_dbg = {0};
+
+// API cho online tuning (pid_tune)
+void state_estimator_set_notch(float frot_max_hz, float q, int enable)
+{
+    if (frot_max_hz > 0.0f)
+        s_notch_frot_max = frot_max_hz;
+    if (q >= 0.5f)
+        s_notch_q = q;
+    s_notch_enabled = (enable != 0);
+    if (!s_notch_enabled)
+        for (int i = 0; i < 3; i++)
+            s_notch[i].f0 = 0.0f;
+}
+
+void state_estimator_get_notch(float *frot_max_hz, float *q, int *enable)
+{
+    if (frot_max_hz)
+        *frot_max_hz = s_notch_frot_max;
+    if (q)
+        *q = s_notch_q;
+    if (enable)
+        *enable = s_notch_enabled ? 1 : 0;
+}
+
+// --- API online cho accel bias ---
+void state_estimator_set_accel_bias(float ax_bias, float ay_bias, int auto_mode)
+{
+    if (ax_bias > -2.0f && ax_bias < 2.0f)
+        s_acc_bias_x = ax_bias;
+    if (ay_bias > -2.0f && ay_bias < 2.0f)
+        s_acc_bias_y = ay_bias;
+    s_acc_bias_auto = (auto_mode != 0);
+    s_acc_bias_init = true; // đánh dấu đã có giá trị, tránh auto ghi đè ngay
+}
+
+void state_estimator_get_accel_bias(float *ax_bias, float *ay_bias, int *auto_mode)
+{
+    if (ax_bias)
+        *ax_bias = s_acc_bias_x;
+    if (ay_bias)
+        *ay_bias = s_acc_bias_y;
+    if (auto_mode)
+        *auto_mode = s_acc_bias_auto ? 1 : 0;
+}
+
+bool state_estimator_get_flow_debug(flow_debug_t *out_dbg)
+{
+    if (!out_dbg)
+        return false;
+    *out_dbg = s_flow_dbg;
+    return true;
+}
+
 // --- BIAS GIA TỐC CỐ ĐỊNH ---
 #define ACCEL_BIAS_X (+0.0108f)
 #define ACCEL_BIAS_Y (+0.0058f)
@@ -53,6 +177,7 @@ static volatile bool s_calib_done = false;
 
 // --- BIẾN NỘI BỘ MODULE ---
 static uav_state_t s_uav_state = {0};
+static uav_raw_t s_raw = {0};
 static SemaphoreHandle_t s_state_mutex = NULL;
 
 static i2c_master_bus_handle_t s_i2c_bus_handle = NULL;
@@ -249,7 +374,7 @@ static void mpu6500_read_task(void *pvParameters)
                     calib_count = 0;
                 }
 
-                vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(4));
+                vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(IMU_LOOP_PERIOD_MS));
                 continue;
             }
 
@@ -300,12 +425,49 @@ static void mpu6500_read_task(void *pvParameters)
             float gx_raw = (gyro[0] * DEG_TO_RAD) - s_gyro_bias_x;
             float gy_raw = (gyro[1] * DEG_TO_RAD) - s_gyro_bias_y;
             float gz_raw = (gyro[2] * DEG_TO_RAD) - s_gyro_bias_z;
+
+            // Lưu mẫu RAW cho log FFT (port 8891) - TRƯỚC LPF/notch
+            {
+                float mot[4];
+                flight_control_get_motors(mot);
+                if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(2)) == pdTRUE)
+                {
+                    s_raw.t_us = (uint32_t)now;
+                    s_raw.gx = gyro[0];
+                    s_raw.gy = gyro[1];
+                    s_raw.gz = gyro[2];
+                    s_raw.ax = accel[0];
+                    s_raw.ay = accel[1];
+                    s_raw.az = accel[2];
+                    s_raw.m[0] = mot[0];
+                    s_raw.m[1] = mot[1];
+                    s_raw.m[2] = mot[2];
+                    s_raw.m[3] = mot[3];
+                    xSemaphoreGive(s_state_mutex);
+                }
+            }
+#if IMU_MEASURE_MODE
+            // Đo nhiễu: chỉ đọc IMU + lưu raw, bỏ Mahony/EKF/state → giữ được 1kHz
+            vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(IMU_LOOP_PERIOD_MS));
+            continue;
+#endif
             static float gx_filt = 0.0f, gy_filt = 0.0f, gz_filt = 0.0f;
             // alpha=0.55 @ 250Hz → fc ≈ 35Hz (đủ chặn nhiễu, không trễ pha)
             // Từ 0.6f giảm xuống 0.4f
             gx_filt += 0.4f * (gx_raw - gx_filt);
             gy_filt += 0.4f * (gy_raw - gy_filt);
             gz_filt += 0.4f * (gz_raw - gz_filt);
+
+            // ===== LỌC NOTCH NHIỄU CÁNH QUẠT / ĐỘNG CƠ =====
+            {
+                float mot[4];
+                flight_control_get_motors(mot);
+                float thr = (mot[0] + mot[1] + mot[2] + mot[3]) * 0.25f;
+                gyro_notch_update(thr, 1.0f / dt);
+                gx_filt = gyro_notch_apply(&s_notch[0], gx_filt);
+                gy_filt = gyro_notch_apply(&s_notch[1], gy_filt);
+                gz_filt = gyro_notch_apply(&s_notch[2], gz_filt);
+            }
             // --- Chuyển sang hệ Body FRD (X: Tiến, Y: Phải, Z: Xuống) ---
 
             // Gia tốc:
@@ -384,21 +546,41 @@ static void mpu6500_read_task(void *pvParameters)
             // -> pos_hold tưởng drone đang trôi. Khi hover gia tốc ngang trung bình ~0
             // nên low-pass chậm của accel world bắt được bias; trừ đi và vẫn giữ accel
             // để phản ứng nhanh (kết hợp flow để chính xác).
-            static float s_ax_bias = 0.0f, s_ay_bias = 0.0f;
-            static bool s_acc_bias_init = false;
+            // s_acc_bias_x/y là biến file-scope (online tunable).
+            // auto = false → giữ nguyên giá trị manual do người dùng set.
             float est_z_bias = altitude_filter_get_z();
-            if (est_z_bias > 0.05f)
+            if (est_z_bias > 0.05f && s_acc_bias_auto)
             {
+                // FIX 1: KHÔNG lấy accel tức thời lúc cất cánh làm giá trị khởi tạo.
+                // Lúc lift-off accel ngang large (~-0.8 m/s²) → bias bị chốt sai,
+                // EKF cộng accel giả → vx trôi. Bắt đầu từ 0 và để low-pass hội tụ.
                 if (!s_acc_bias_init)
                 {
-                    s_ax_bias = ax_world_raw;
-                    s_ay_bias = ay_world_raw;
+                    s_acc_bias_x = 0.0f;
+                    s_acc_bias_y = 0.0f;
                     s_acc_bias_init = true;
                 }
-                float bk = dt / 5.0f; // tau 5s
-                if (bk > 1.0f) bk = 1.0f;
-                s_ax_bias += (ax_world_raw - s_ax_bias) * bk;
-                s_ay_bias += (ay_world_raw - s_ay_bias) * bk;
+
+                // FIX 2: chỉ cập nhật khi gần hover (vz nhỏ, ít xoay yaw)
+                float est_vz_now = altitude_filter_get_vz();
+                if (fabsf(est_vz_now) < 0.05f && fabsf(gz_body) < 0.10f)
+                {
+                    float bk = dt / 5.0f; // tau 5s
+                    if (bk > 1.0f)
+                        bk = 1.0f;
+                    s_acc_bias_x += (ax_world_raw - s_acc_bias_x) * bk;
+                    s_acc_bias_y += (ay_world_raw - s_acc_bias_y) * bk;
+
+                    // FIX 3: clamp ±0.5 m/s²
+                    if (s_acc_bias_x > 0.5f)
+                        s_acc_bias_x = 0.5f;
+                    if (s_acc_bias_x < -0.5f)
+                        s_acc_bias_x = -0.5f;
+                    if (s_acc_bias_y > 0.5f)
+                        s_acc_bias_y = 0.5f;
+                    if (s_acc_bias_y < -0.5f)
+                        s_acc_bias_y = -0.5f;
+                }
             }
 
             // 2. TÍCH LŨY GIA TỐC VÀ DOWNSAMPLE EKF PREDICT XUỐNG 50Hz (5 VÒNG LẶP = 20ms)
@@ -414,7 +596,7 @@ static void mpu6500_read_task(void *pvParameters)
                 altitude_filter_predict(0.0f, dt_ekf);
                 // Dung lai accel da tru bias (bias estimator o tren) de EKF phan ung nhanh,
                 // flow van la nguon do chinh xac (R thap khi squal cao).
-                flow_filter_predict(ax_world_raw - s_ax_bias, ay_world_raw - s_ay_bias, dt_ekf);
+                flow_filter_predict(ax_world_raw - s_acc_bias_x, ay_world_raw - s_acc_bias_y, dt_ekf);
 
                 az_accum = 0.0f;
                 ax_accum = 0.0f;
@@ -441,7 +623,7 @@ static void mpu6500_read_task(void *pvParameters)
                 xSemaphoreGive(s_state_mutex);
             }
         }
-        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(4)); // 250Hz (4ms)
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(IMU_LOOP_PERIOD_MS)); // 250Hz (4ms)
     }
 }
 // --- TASK MONITOR SENSOR (CORE 0 - 20Hz / OPTICAL FLOW + TOF + EKF UPDATE) ---
@@ -507,6 +689,14 @@ static void sensor_monitor_task(void *pvParameters)
         float est_vz = altitude_filter_get_vz();
         float z_for_flow = (est_z < 0.05f) ? 0.05f : est_z;
 
+        // --- DEBUG PMW3901 ---
+        s_flow_dbg.dx = pmw_motion.deltaX;
+        s_flow_dbg.dy = pmw_motion.deltaY;
+        s_flow_dbg.motion = pmw_motion.motionOccured ? 1 : 0;
+        s_flow_dbg.squal = pmw_motion.squal;
+        s_flow_dbg.dt_mon = dt_monitor;
+        s_flow_dbg.z_flow = z_for_flow;
+
         // --- 2. PHƯƠNG ÁN A: TÍNH VẬN TỐC BODY -> XOAY SANG WORLD FRAME ---
         if (state_valid)
         {
@@ -527,6 +717,14 @@ static void sensor_monitor_task(void *pvParameters)
                     vx_flow = flow_trans_x * z_for_flow;
                     vy_flow = flow_trans_y * z_for_flow;
                 }
+                else
+                {
+                    s_flow_dbg.skip++;
+                }
+            }
+            else
+            {
+                s_flow_dbg.skip++;
             }
 
             raw_vx_flow = vx_flow;
@@ -543,6 +741,7 @@ static void sensor_monitor_task(void *pvParameters)
             if (pmw_motion.squal >= 15)
             {
                 flow_filter_update(vx_world_meas, vy_world_meas, pmw_motion.squal);
+                s_flow_dbg.upd++;
             }
         }
 
@@ -652,6 +851,20 @@ bool state_estimator_get_state(uav_state_t *out_state)
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(2)) == pdTRUE)
     {
         *out_state = s_uav_state;
+        xSemaphoreGive(s_state_mutex);
+        return true;
+    }
+    return false;
+}
+
+bool state_estimator_get_raw(uav_raw_t *out_raw)
+{
+    if (out_raw == NULL)
+        return false;
+
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(2)) == pdTRUE)
+    {
+        *out_raw = s_raw;
         xSemaphoreGive(s_state_mutex);
         return true;
     }

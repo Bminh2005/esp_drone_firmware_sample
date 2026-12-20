@@ -15,8 +15,9 @@ import signal
 import csv
 from datetime import datetime
 from pathlib import Path
+import os
 
-DRONE_IP = "192.168.0.2"
+DRONE_IP = os.environ.get("DRONE_IP", "192.168.0.2")
 CMD_PORT = 8888
 TELEM_PORT = 8889
 STATE_PORT = 8890
@@ -58,6 +59,27 @@ def parse_telem(line):
     except ValueError:
         return None
 
+def land_and_disarm(timeout=8.0):
+    """Hạ cánh từ từ: gửi z=0 (armed), chờ drone chạm đất rồi mới disarm.
+    Tránh disarm khi drone còn trên không -> rơi bụp."""
+    print("  Hạ cánh từ từ...")
+    t0 = time.time()
+    while time.time() - t0 < timeout and running:
+        send_cmd(armed=True, z=0.0)
+        try:
+            data, _ = sock_rx.recvfrom(512)
+            line = data.decode('ascii', errors='ignore').strip()
+            vals = parse_telem(line)
+            if vals and len(vals) >= 5 and vals[4] < 0.05:
+                break
+        except socket.timeout:
+            pass
+        time.sleep(0.02)
+    print("  [LAND] Đã chạm đất → DISARM")
+    for _ in range(20):
+        send_cmd(armed=False, z=0.0)
+        time.sleep(0.02)
+
 # Telemetry fields (24 giá trị theo thứ tự firmware)
 FIELDS = [
     "roll", "pitch", "yaw",
@@ -67,7 +89,10 @@ FIELDS = [
     "gx", "gy", "gz", "u_roll", "u_pitch", "u_yaw",
     "m1", "m2", "m3", "m4",
     "ax_world", "ay_world", "flow_raw_vx", "flow_raw_vy",
-    "dist_mm", "squal", "vbat", "vz"
+    "dist_mm", "squal", "vbat", "vz",
+    "accel_bias_x", "accel_bias_y",
+    "raw_dx", "raw_dy", "motion_occ", "dt_mon", "z_flow", "flow_upd", "flow_skip",
+    "x", "y"
 ]
 
 # ========== TEST 1: STATIC GYRO ==========
@@ -108,7 +133,7 @@ def test_static(duration=10.0, motor_percent=0):
     return filename
 
 # ========== TEST 2: HOVER ==========
-def test_hover(target_z=0.5, duration=10.0):
+def test_hover(target_z=0.5, duration=30.0):
     print(f"\n=== TEST HOVER: z={target_z}m, {duration}s ===")
     filename = LOG_DIR / f"hover_z{int(target_z*100)}cm_{datetime.now():%H%M%S}.csv"
     
@@ -142,12 +167,7 @@ def test_hover(target_z=0.5, duration=10.0):
         
         # Bước 3: Hạ cánh
         print("  [3/3] Hạ cánh + DISARM...")
-        for _ in range(50):
-            send_cmd(armed=True, z=0.0)
-            time.sleep(0.02)
-        for _ in range(20):
-            send_cmd(armed=False, z=0.0)
-            time.sleep(0.02)
+        land_and_disarm()
     
     print(f"[OK] Log: {filename}")
     return filename
@@ -183,10 +203,7 @@ def test_alt_hold(target_z=0.5, duration=8.0):
             time.sleep(0.05)
         
         # Hạ + disarm
-        for _ in range(50):
-            send_cmd(armed=True, z=0.0); time.sleep(0.02)
-        for _ in range(20):
-            send_cmd(armed=False); time.sleep(0.02)
+        land_and_disarm()
     
     print(f"[OK] Log: {filename}")
     return filename
@@ -243,10 +260,7 @@ def test_pos_hold(target_z=0.5, duration=10.0):
             time.sleep(0.05)
         
         # Hạ + disarm
-        for _ in range(50):
-            send_cmd(armed=True, z=0.0); time.sleep(0.02)
-        for _ in range(20):
-            send_cmd(armed=False); time.sleep(0.02)
+        land_and_disarm()
     
     print(f"[OK] Log: {filename}")
     return filename

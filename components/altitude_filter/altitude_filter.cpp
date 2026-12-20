@@ -25,7 +25,7 @@ P(1, 1) = 0.1f;
 Q(0, 0) = 0.2f;
 Q(0, 1) = 0.0f;
 Q(1, 0) = 0.0f;
-Q(1, 1) = 5.0f;  // TANG tu 0.5 -> 3.0: vz bam nhanh hon, giam tre ~0.2s gay vot/tut do cao
+Q(1, 1) = 15.0f; // 5.0 -> 15.0: vz bam nhanh hon (log 165730: vz tre ~0.5s, chi bang ~50% dz/dt)
 }
 
 // Định nghĩa hệ thống vi phân: xDot = F*x + G*u
@@ -84,7 +84,7 @@ extern "C"
 
             float measured[1] = {z_meas};
             float expected[1] = {s_ekf->X(0, 0)};
-            float R[1] = {0.0025f}; // Nhiễu ToF (~5cm)^2
+            float R[1] = {0.0005f}; // 0.0025 -> 0.0005 (~2.2cm)^2: giam smoothing, vz khop dz/dt
 
             s_ekf->Update(H, measured, expected, R);
         }

@@ -2,7 +2,7 @@
 """Debug từng layer - chạy để tìm chính xác lỗi ở đâu"""
 import socket, struct, time
 
-DRONE_IP = "192.168.0.2"
+DRONE_IP = os.environ.get("DRONE_IP", "192.168.0.2")
 CMD_PORT = 8888
 STATE_PORT = 8890
 
@@ -10,6 +10,7 @@ print("=" * 60)
 print("STEP 1: Kiểm tra kết nối WiFi")
 print("=" * 60)
 import subprocess
+import os
 result = subprocess.run(["ping", "-c", "2", "-W", "1", DRONE_IP],
                        capture_output=True, text=True)
 if result.returncode != 0:

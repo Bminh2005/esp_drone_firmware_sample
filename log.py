@@ -14,8 +14,9 @@ Chạy:  python3 log.py
 import socket
 import struct
 import time
+import os
 
-DRONE_IP = "192.168.0.2"
+DRONE_IP = os.environ.get("DRONE_IP", "192.168.0.2")
 CMD_PORT = 8888
 TELEM_PORT = 8889
 
@@ -29,6 +30,9 @@ FIELDS = [
     "m1", "m2", "m3", "m4",
     "ax_world", "ay_world", "flow_raw_vx", "flow_raw_vy",
     "dist_mm", "squal", "vbat", "vz",
+    "accel_bias_x", "accel_bias_y",
+    "raw_dx", "raw_dy", "motion_occ", "dt_mon", "z_flow", "flow_upd", "flow_skip",
+    "x", "y",
 ]
 
 
